@@ -1,0 +1,69 @@
+"""
+================================================================================
+Per-run analytics accumulator.
+================================================================================
+
+The Stats class collects counters and timings for YOLO and Qwen across the
+whole run. The module exposes a single shared `stats` instance that any
+module can import and update:
+
+    from src.analytics import stats
+    stats.yolo_frames += 1
+
+At the end of a run, call stats.report() to print a formatted summary.
+================================================================================
+"""
+
+from src.banner import C, cprint, section_header
+
+
+class Stats:
+    """Accumulates counts and timings for YOLO and Qwen across the whole run."""
+
+    def __init__(self):
+        self.yolo_frames = 0          # how many frames YOLO analyzed
+        self.yolo_time = 0.0          # cumulative YOLO seconds
+        self.qwen_frames = 0          # how many frames Qwen analyzed
+        self.qwen_time = 0.0          # cumulative Qwen seconds
+        self.videos_processed = 0     # videos run through the pipeline
+        self.frames_extracted = 0     # total frames pulled from all videos
+
+    def report(self):
+        """Print a formatted analytics block to the terminal."""
+        section_header("PERFORMANCE ANALYTICS")
+
+        cprint(f"Videos processed        : {self.videos_processed}", C.WHITE)
+        cprint(f"Total frames extracted  : {self.frames_extracted}", C.WHITE)
+
+        # YOLO block (fast model)
+        cprint("\n--- YOLO ---", C.BRIGHT_BLUE, bold=True)
+        cprint(f"Frames analyzed         : {self.yolo_frames}", C.BLUE)
+        cprint(f"Total time              : {self.yolo_time:.2f}s", C.BLUE)
+        if self.yolo_frames > 0:
+            avg_ms = (self.yolo_time / self.yolo_frames) * 1000
+            cprint(f"Average per frame       : {avg_ms:.1f} ms", C.BLUE)
+
+        # Qwen block (slow model)
+        cprint("\n--- Qwen (VLM) ---", C.BRIGHT_MAGENTA, bold=True)
+        cprint(f"Frames analyzed         : {self.qwen_frames}", C.MAGENTA)
+        cprint(f"Total time              : {self.qwen_time:.2f}s", C.MAGENTA)
+        if self.qwen_frames > 0:
+            avg_s = self.qwen_time / self.qwen_frames
+            cprint(f"Average per frame       : {avg_s:.2f} s", C.MAGENTA)
+
+        # Combined inference time
+        total_time = self.yolo_time + self.qwen_time
+        cprint(f"\nTotal inference time    : {total_time:.2f}s",
+               C.BRIGHT_WHITE, bold=True)
+
+        # Speed ratio justifies the two-stage design.
+        if self.yolo_frames > 0 and self.qwen_frames > 0:
+            yolo_avg_ms = (self.yolo_time / self.yolo_frames) * 1000
+            qwen_avg_ms = (self.qwen_time / self.qwen_frames) * 1000
+            ratio = qwen_avg_ms / yolo_avg_ms if yolo_avg_ms > 0 else 0
+            cprint(f"Qwen is ~{ratio:.0f}x slower per frame than YOLO",
+                   C.BRIGHT_YELLOW, bold=True)
+
+
+# Module-level singleton imported by every other module.
+stats = Stats()

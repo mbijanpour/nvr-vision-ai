@@ -1,0 +1,73 @@
+# ============================================================================
+# Umbrella Security Solutions - CCTV Pipeline
+# ============================================================================
+
+# --- Python virtual environment ---
+venv/
+.venv/
+env/
+ENV/
+
+# --- Python bytecode / cache ---
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+
+# --- Build artifacts ---
+build/
+dist/
+*.egg-info/
+.eggs/
+pip-wheel-metadata/
+
+# --- Testing ---
+.pytest_cache/
+.coverage
+.coverage.*
+htmlcov/
+.tox/
+.nox/
+
+# --- Type checkers / linters ---
+.mypy_cache/
+.ruff_cache/
+.dmypy.json
+dmypy.json
+.pyre/
+
+# --- Model weights (large binaries - re-download from source) ---
+models/*.pt
+models/*.pth
+models/*.onnx
+models/*.gguf
+models/*.bin
+
+# --- Logs ---
+logs/
+*.log
+
+# --- Environment variables / secrets ---
+.env
+.env.*
+!.env.example
+
+# --- Archived scripts (kept locally, not part of the repo) ---
+archive/
+
+# --- IDE / editor ---
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# --- OS-generated ---
+Thumbs.db
+ehthumbs.db
+Desktop.ini
+$RECYCLE.BIN/
+.DS_Store
+
+# --- ffmpeg / temp outputs (if any ever appear) ---
+*.tmp
