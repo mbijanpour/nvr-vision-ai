@@ -3,14 +3,16 @@
 Per-run analytics accumulator.
 ================================================================================
 
-The Stats class collects counters and timings for YOLO and Qwen across the
-whole run. The module exposes a single shared `stats` instance that any
-module can import and update:
+The Stats class collects counters and timings for YOLO, Qwen, and face
+recognition across the whole run. The module exposes a single shared
+`stats` instance that any module can import and update:
 
     from src.analytics import stats
     stats.yolo_frames += 1
 
 At the end of a run, call stats.report() to print a formatted summary.
+The Qwen and face sections only appear if those subsystems were used,
+so a mode-4 run (face only) does not show empty Qwen blocks and vice versa.
 ================================================================================
 """
 
@@ -18,7 +20,7 @@ from src.banner import C, cprint, section_header
 
 
 class Stats:
-    """Accumulates counts and timings for YOLO and Qwen across the whole run."""
+    """Accumulates counts and timings for YOLO, Qwen, and face recognition."""
 
     def __init__(self):
         self.yolo_frames = 0              # how many frames YOLO analyzed
@@ -28,6 +30,8 @@ class Stats:
         self.qwen_prompt_tokens = 0       # cumulative prompt tokens
         self.qwen_completion_tokens = 0   # cumulative completion tokens
         self.qwen_total_tokens = 0        # cumulative total tokens
+        self.faces_detected = 0           # total faces found by SCRFD (mode 4)
+        self.matches_found = 0            # total target matches (mode 4)
         self.videos_processed = 0         # videos run through the pipeline
         self.frames_extracted = 0         # total frames pulled from all videos
 
@@ -38,7 +42,7 @@ class Stats:
         cprint(f"Videos processed        : {self.videos_processed}", C.WHITE)
         cprint(f"Total frames extracted  : {self.frames_extracted}", C.WHITE)
 
-        # YOLO block (fast model)
+        # YOLO block (fast model) — always shown, every mode uses it.
         cprint("\n--- YOLO ---", C.BRIGHT_BLUE, bold=True)
         cprint(f"Frames analyzed         : {self.yolo_frames}", C.BLUE)
         cprint(f"Total time              : {self.yolo_time:.2f}s", C.BLUE)
@@ -46,26 +50,32 @@ class Stats:
             avg_ms = (self.yolo_time / self.yolo_frames) * 1000
             cprint(f"Average per frame       : {avg_ms:.1f} ms", C.BLUE)
 
-                # Qwen block (slow model)
-        cprint("\n--- Qwen (VLM) ---", C.BRIGHT_MAGENTA, bold=True)
-        cprint(f"Frames analyzed         : {self.qwen_frames}", C.MAGENTA)
-        cprint(f"Total time              : {self.qwen_time:.2f}s", C.MAGENTA)
+        # Face recognition block — only shown if faces were involved.
+        if self.faces_detected > 0 or self.matches_found > 0:
+            cprint("\n--- Face recognition ---", C.BRIGHT_CYAN, bold=True)
+            cprint(f"Faces detected          : {self.faces_detected}", C.CYAN)
+            cprint(f"Matches found           : {self.matches_found}", C.CYAN)
+
+        # Qwen block — only shown if Qwen was used.
         if self.qwen_frames > 0:
+            cprint("\n--- Qwen (VLM) ---", C.BRIGHT_MAGENTA, bold=True)
+            cprint(f"Frames analyzed         : {self.qwen_frames}", C.MAGENTA)
+            cprint(f"Total time              : {self.qwen_time:.2f}s", C.MAGENTA)
             avg_s = self.qwen_time / self.qwen_frames
             cprint(f"Average per frame       : {avg_s:.2f} s", C.MAGENTA)
 
-        # Token usage block — reported even if 0, so you notice if the
-        # API ever stops returning usage data.
-        cprint("\n--- Token usage ---", C.BRIGHT_MAGENTA, bold=True)
-        cprint(f"Prompt tokens           : {self.qwen_prompt_tokens}", C.MAGENTA)
-        cprint(f"Completion tokens       : {self.qwen_completion_tokens}", C.MAGENTA)
-        cprint(f"Total tokens            : {self.qwen_total_tokens}",
-               C.BRIGHT_MAGENTA, bold=True)
-        if self.qwen_frames > 0 and self.qwen_total_tokens > 0:
-            avg_prompt = self.qwen_prompt_tokens / self.qwen_frames
-            avg_completion = self.qwen_completion_tokens / self.qwen_frames
-            cprint(f"Avg per call            : {avg_prompt:.0f} prompt + "
-                   f"{avg_completion:.1f} completion", C.MAGENTA)
+            cprint("\n--- Token usage ---", C.BRIGHT_MAGENTA, bold=True)
+            cprint(f"Prompt tokens           : {self.qwen_prompt_tokens}",
+                   C.MAGENTA)
+            cprint(f"Completion tokens       : {self.qwen_completion_tokens}",
+                   C.MAGENTA)
+            cprint(f"Total tokens            : {self.qwen_total_tokens}",
+                   C.BRIGHT_MAGENTA, bold=True)
+            if self.qwen_total_tokens > 0:
+                avg_prompt = self.qwen_prompt_tokens / self.qwen_frames
+                avg_completion = self.qwen_completion_tokens / self.qwen_frames
+                cprint(f"Avg per call            : {avg_prompt:.0f} prompt + "
+                       f"{avg_completion:.1f} completion", C.MAGENTA)
 
         # Combined inference time
         total_time = self.yolo_time + self.qwen_time
@@ -89,6 +99,8 @@ class Stats:
         self.qwen_prompt_tokens = 0
         self.qwen_completion_tokens = 0
         self.qwen_total_tokens = 0
+        self.faces_detected = 0
+        self.matches_found = 0
         self.videos_processed = 0
         self.frames_extracted = 0
 

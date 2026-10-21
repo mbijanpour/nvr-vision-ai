@@ -94,6 +94,11 @@ YOLO_CONF_THRESHOLD = 0.5
 #     better still, but the vision-token cost is 3.7x that of 512px for
 #     maybe a small accuracy gain. 768px is the sweet spot.
 #
+#   - Target mode: face recognition needs the highest resolution. Faces
+#     are small in CCTV; 512 or 768px throws away pixels. 1920px matches
+#     the native width of 1080p footage. Qwen is not used in this mode,
+#     so the extra resolution has no token cost — only CPU time.
+#
 # Each config is a dict with four keys:
 #   interval_seconds : target gap between sampled frames
 #   min_frames       : always sample at least this many
@@ -112,6 +117,13 @@ FRAME_CONFIG_GENDER = {
     "min_frames": 8,
     "max_frames": 16,
     "width": 768,
+}
+
+FRAME_CONFIG_FACE = {
+    "interval_seconds": 4,
+    "min_frames": 8,
+    "max_frames": 20,
+    "width": 1920,
 }
 
 
@@ -162,3 +174,54 @@ _MODEL_CANDIDATES = [
 ]
 
 MODEL_PATH = next((p for p in _MODEL_CANDIDATES if p.exists()), None)
+
+# =============================================================================
+# FACE RECOGNITION (MODE 4)
+# =============================================================================
+# Used by src/face.py and the pipeline for Mode 4 face matching.
+
+# Cosine similarity threshold for declaring a face match — this is the BASE
+# threshold that applies to large, clear faces. For smaller faces, see the
+# size-scaled threshold below.
+#   0.6+  : very strict, few false positives, many missed matches
+#   0.5   : balanced default
+#   0.4   : permissive — recommended for CCTV footage
+#   0.35  : very permissive — expect false positives
+FACE_MATCH_THRESHOLD = 0.5
+
+# --- Size-scaled threshold ---
+# Small faces produce noisier ArcFace embeddings. A 25px face of the target
+# might score only 0.40, while a 60px face of the same person scores 0.70.
+# Using a fixed 0.5 threshold would miss all the small-face matches.
+#
+# This setting lowers the threshold linearly for faces below
+# SCALE_THRESHOLD_FULL_PX, reaching FACE_MATCH_THRESHOLD - SCALE_THRESHOLD_RELIEF
+# at MIN_FACE_SIZE_PX.
+#
+# Example with defaults (base=0.5, full=60, relief=0.15, min=25):
+#   60px+ face -> 0.500 threshold (unchanged)
+#   50px face  -> 0.457
+#   40px face  -> 0.414
+#   30px face  -> 0.371
+#   25px face  -> 0.350
+#
+# Set SCALE_THRESHOLD_RELIEF = 0.0 to disable size scaling and use the base
+# threshold for all face sizes (original behavior).
+SCALE_THRESHOLD_FULL_PX = 60    # faces >= this use the base threshold
+SCALE_THRESHOLD_RELIEF = 0.15   # max reduction for the smallest faces
+
+# SCRFD face detection threshold (passed to FaceAnalysis.prepare()).
+# Higher = fewer detections but less risk of "faces" in shadows.
+FACE_DETECTION_THRESHOLD = 0.5
+
+# SCRFD detection input size.
+# 640x640  : fast, misses small faces (<30px)
+# 1024x1024: ~2.5x slower, catches most small faces (20-40px) — recommended
+# 1280x1280: ~4x slower, marginal gain over 1024
+FACE_DET_SIZE = (1024, 1024)
+
+# Minimum face short-edge size in pixels for a face to be considered
+# usable. Below this, ArcFace accuracy degrades sharply. Faces smaller
+# than this are still embedded and compared (using the minimum effective
+# threshold), but their scores are less reliable.
+MIN_FACE_SIZE_PX = 25

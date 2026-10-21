@@ -72,6 +72,9 @@ $RECYCLE.BIN/
 # --- ffmpeg / temp outputs (if any ever appear) ---
 *.tmp
 
-#deepseek-ai related 
+# deepseek-ai related 
 DeepSeek Chats/
 Umberalla security solutions part *.md
+
+# target picture refrences
+targets/
