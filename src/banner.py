@@ -71,6 +71,11 @@ def cprint(text, color="", bold=False):
     prefix = (C.BOLD if bold else "") + color
     print(f"{prefix}{text}{C.RESET}")
 
+     # Also write to the log file, if logging is active.
+    # Import here, not at module level, to avoid a startup-time import cycle.
+    from src import logging_setup
+    logging_setup.log_line(text)
+
 
 def section_header(title):
     """

@@ -21,12 +21,15 @@ class Stats:
     """Accumulates counts and timings for YOLO and Qwen across the whole run."""
 
     def __init__(self):
-        self.yolo_frames = 0          # how many frames YOLO analyzed
-        self.yolo_time = 0.0          # cumulative YOLO seconds
-        self.qwen_frames = 0          # how many frames Qwen analyzed
-        self.qwen_time = 0.0          # cumulative Qwen seconds
-        self.videos_processed = 0     # videos run through the pipeline
-        self.frames_extracted = 0     # total frames pulled from all videos
+        self.yolo_frames = 0              # how many frames YOLO analyzed
+        self.yolo_time = 0.0              # cumulative YOLO seconds
+        self.qwen_frames = 0              # how many frames Qwen analyzed
+        self.qwen_time = 0.0              # cumulative Qwen seconds
+        self.qwen_prompt_tokens = 0       # cumulative prompt tokens
+        self.qwen_completion_tokens = 0   # cumulative completion tokens
+        self.qwen_total_tokens = 0        # cumulative total tokens
+        self.videos_processed = 0         # videos run through the pipeline
+        self.frames_extracted = 0         # total frames pulled from all videos
 
     def report(self):
         """Print a formatted analytics block to the terminal."""
@@ -43,13 +46,26 @@ class Stats:
             avg_ms = (self.yolo_time / self.yolo_frames) * 1000
             cprint(f"Average per frame       : {avg_ms:.1f} ms", C.BLUE)
 
-        # Qwen block (slow model)
+                # Qwen block (slow model)
         cprint("\n--- Qwen (VLM) ---", C.BRIGHT_MAGENTA, bold=True)
         cprint(f"Frames analyzed         : {self.qwen_frames}", C.MAGENTA)
         cprint(f"Total time              : {self.qwen_time:.2f}s", C.MAGENTA)
         if self.qwen_frames > 0:
             avg_s = self.qwen_time / self.qwen_frames
             cprint(f"Average per frame       : {avg_s:.2f} s", C.MAGENTA)
+
+        # Token usage block — reported even if 0, so you notice if the
+        # API ever stops returning usage data.
+        cprint("\n--- Token usage ---", C.BRIGHT_MAGENTA, bold=True)
+        cprint(f"Prompt tokens           : {self.qwen_prompt_tokens}", C.MAGENTA)
+        cprint(f"Completion tokens       : {self.qwen_completion_tokens}", C.MAGENTA)
+        cprint(f"Total tokens            : {self.qwen_total_tokens}",
+               C.BRIGHT_MAGENTA, bold=True)
+        if self.qwen_frames > 0 and self.qwen_total_tokens > 0:
+            avg_prompt = self.qwen_prompt_tokens / self.qwen_frames
+            avg_completion = self.qwen_completion_tokens / self.qwen_frames
+            cprint(f"Avg per call            : {avg_prompt:.0f} prompt + "
+                   f"{avg_completion:.1f} completion", C.MAGENTA)
 
         # Combined inference time
         total_time = self.yolo_time + self.qwen_time
@@ -63,6 +79,18 @@ class Stats:
             ratio = qwen_avg_ms / yolo_avg_ms if yolo_avg_ms > 0 else 0
             cprint(f"Qwen is ~{ratio:.0f}x slower per frame than YOLO",
                    C.BRIGHT_YELLOW, bold=True)
+
+    def reset(self):
+        """Zero all counters. Called at the start of each run in menu mode."""
+        self.yolo_frames = 0
+        self.yolo_time = 0.0
+        self.qwen_frames = 0
+        self.qwen_time = 0.0
+        self.qwen_prompt_tokens = 0
+        self.qwen_completion_tokens = 0
+        self.qwen_total_tokens = 0
+        self.videos_processed = 0
+        self.frames_extracted = 0
 
 
 # Module-level singleton imported by every other module.

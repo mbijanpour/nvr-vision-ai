@@ -19,25 +19,50 @@ from pathlib import Path
 # =============================================================================
 # The VLM confirmation stage. Runs only on frames YOLO has already flagged.
 
-# The exact model ID as shown in LM Studio's server tab. Verify the current
-# list with:  curl.exe http://localhost:1234/v1/models
 LM_STUDIO_MODEL = "qwen2.5-vl-7b-instruct"
-
-# Where LM Studio's OpenAI-compatible server is listening.
 LM_STUDIO_URL = "http://localhost:1234/v1/chat/completions"
 LM_STUDIO_HEALTH_URL = "http://localhost:1234/v1/models"
 
-# Prompt sent to Qwen for each candidate frame. The "ignore" clause matters:
-# it prevents false positives from non-human motion (pets, cars, shadows).
-VLM_PROMPT = (
+# --- Person mode prompt ---
+# Simple yes/no: is any human visible in this frame?
+VLM_PROMPT_PERSON = (
     "CCTV frame. Person visible? "
     "Ignore animals, cars, shadows, branches. "
     "Yes or No only."
 )
+VLM_MAX_TOKENS_PERSON = 1
 
-# Cap the response to a single token. "Yes" and "No" are single tokens in
-# Qwen's tokenizer, so this is safe and cuts generation time roughly in half.
-VLM_MAX_TOKENS = 1
+# --- Female mode prompt ---
+# Asks specifically "is a woman visible?" so a mixed frame (man + woman)
+# answers Female, which keeps the video under the any-female-wins policy.
+# The word "ANY" and "even if men are also present" remove ambiguity for
+# small models that might otherwise misclassify mixed-gender frames.
+VLM_PROMPT_GENDER = (
+    "CCTV frame. Look for a woman or girl. "
+    "Answer Female if ANY woman or girl is visible, "
+    "even if men or boys are also present. "
+    "Answer Male only if NO woman or girl is visible "
+    "but at least one man or boy is. "
+    "Answer None if no person is visible or the view is too unclear. "
+    "One word only:"
+)
+VLM_MAX_TOKENS_GENDER = 3
+
+# --- Male mode prompt ---
+# Mirror of the female prompt. Asks specifically "is a man visible?" so a
+# mixed frame (man + woman) answers Male, which keeps the video under the
+# any-male-wins policy. Parallel wording to VLM_PROMPT_GENDER so both
+# modes behave identically, just with opposite targets.
+VLM_PROMPT_MALE = (
+    "CCTV frame. Look for a man or boy. "
+    "Answer Male if ANY man or boy is visible, "
+    "even if women or girls are also present. "
+    "Answer Female only if NO man or boy is visible "
+    "but at least one woman or girl is. "
+    "Answer None if no person is visible or the view is too unclear. "
+    "One word only:"
+)
+VLM_MAX_TOKENS_MALE = 3
 
 # Safety net in case the model tries to keep generating after the first token.
 VLM_STOP = ["\n", ".", ","]
@@ -48,32 +73,18 @@ VLM_STOP = ["\n", ".", ","]
 # =============================================================================
 # The fast pre-filter. Runs on every extracted frame.
 
-# Filename of the YOLOv8n weights. The actual file location is resolved
-# dynamically below (see MODEL_PATH).
 YOLO_MODEL_NAME = "yolov8n.pt"
-
-# COCO dataset class ID for "person". Do not change.
 PERSON_CLASS_ID = 0
-
-# Minimum confidence for YOLO to flag a detection. Higher = fewer false
-# positives at the cost of possibly missing weak or distant detections.
 YOLO_CONF_THRESHOLD = 0.5
 
 
 # =============================================================================
 # FRAME SAMPLING
 # =============================================================================
-# The pipeline extracts a fixed interval between frames, clamped between
-# MIN_FRAMES and MAX_FRAMES. Short clips get MIN_FRAMES, long clips get
-# up to MAX_FRAMES, and clips in between scale with duration.
 
-FRAME_INTERVAL_SECONDS = 7     # target seconds between frames
-MIN_FRAMES = 4                 # always extract at least this many
-MAX_FRAMES = 12                # never extract more than this
-
-# Frames are downscaled to this width before being sent to either model.
-# The VLM's vision encoder cost scales with pixel count, so 512px is
-# roughly 4x faster than 1080p with no meaningful accuracy loss for CCTV.
+FRAME_INTERVAL_SECONDS = 7
+MIN_FRAMES = 4
+MAX_FRAMES = 12
 FRAME_WIDTH = 512
 
 
@@ -81,32 +92,33 @@ FRAME_WIDTH = 512
 # FILE HANDLING
 # =============================================================================
 
-# Extensions the pipeline will look for in the target folder.
-# Case-insensitive matching is handled at scan time.
 VIDEO_EXTENSIONS = [".dav", ".mp4", ".avi", ".mkv", ".mov"]
 
 # SAFETY SWITCH.
 #   False -> report what would be deleted, but do not touch any files.
-#   True  -> actually delete videos where no human was detected.
-#
-# Leave this False until you have verified accuracy on multiple dry runs.
-# Any analysis failure (LM Studio down, ffmpeg crash) keeps the file
-# regardless of this setting.
+#   True  -> actually delete videos.
+# Note: the interactive menu has its own session-only toggle that starts
+# from this value on every fresh launch. See src/cli.py.
 DELETE_FILES = False
+
+
+# =============================================================================
+# LOGGING
+# =============================================================================
+
+# Master switch for per-run log files. If True, every cprint() call is
+# also written to a timestamped file in LOGS_DIR (ANSI codes stripped).
+LOG_TO_FILE = True
+
+# If True, also write a machine-readable JSON summary at the end of each
+# run: video names, verdicts, timings, token usage. Useful for comparing
+# runs programmatically.
+LOG_JSON_SUMMARY = True
 
 
 # =============================================================================
 # PATHS
 # =============================================================================
-# Project layout is:
-#
-#   <project root>/
-#   ├── config/settings.py     <- this file
-#   ├── src/                   <- source code
-#   ├── models/yolov8n.pt      <- model weights
-#   └── logs/                  <- optional log output
-#
-# PROJECT_ROOT is the parent of the config folder.
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 MODELS_DIR   = PROJECT_ROOT / "models"
@@ -116,17 +128,6 @@ LOGS_DIR     = PROJECT_ROOT / "logs"
 # =============================================================================
 # MODEL PATH RESOLUTION
 # =============================================================================
-# Ultralytics looks for the model file in the current working directory,
-# which causes a re-download every time you run the script from a different
-# folder. To avoid that, we resolve the model path here, once, at import time.
-#
-# We check three locations in order:
-#   1. <project root>/yolov8n.pt
-#   2. <project root>/models/yolov8n.pt
-#   3. <project root>/../models/yolov8n.pt   (sibling models folder)
-#
-# The first match wins. If none exist, MODEL_PATH is None and callers should
-# raise a clear error instead of silently re-downloading.
 
 _MODEL_CANDIDATES = [
     PROJECT_ROOT / YOLO_MODEL_NAME,
