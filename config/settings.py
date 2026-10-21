@@ -35,8 +35,6 @@ VLM_MAX_TOKENS_PERSON = 1
 # --- Female mode prompt ---
 # Asks specifically "is a woman visible?" so a mixed frame (man + woman)
 # answers Female, which keeps the video under the any-female-wins policy.
-# The word "ANY" and "even if men are also present" remove ambiguity for
-# small models that might otherwise misclassify mixed-gender frames.
 VLM_PROMPT_GENDER = (
     "CCTV frame. Look for a woman or girl. "
     "Answer Female if ANY woman or girl is visible, "
@@ -51,8 +49,7 @@ VLM_MAX_TOKENS_GENDER = 3
 # --- Male mode prompt ---
 # Mirror of the female prompt. Asks specifically "is a man visible?" so a
 # mixed frame (man + woman) answers Male, which keeps the video under the
-# any-male-wins policy. Parallel wording to VLM_PROMPT_GENDER so both
-# modes behave identically, just with opposite targets.
+# any-male-wins policy.
 VLM_PROMPT_MALE = (
     "CCTV frame. Look for a man or boy. "
     "Answer Male if ANY man or boy is visible, "
@@ -75,17 +72,47 @@ VLM_STOP = ["\n", ".", ","]
 
 YOLO_MODEL_NAME = "yolov8n.pt"
 PERSON_CLASS_ID = 0
+
+# Minimum confidence for YOLO to flag a detection. Higher = fewer false
+# positives at the cost of missing weak/distant detections.
 YOLO_CONF_THRESHOLD = 0.5
 
 
 # =============================================================================
-# FRAME SAMPLING
+# FRAME SAMPLING (PER-MODE)
 # =============================================================================
+# Different modes have different frame needs:
+#
+#   - Person mode: just needs to see "any human". A person is a person
+#     at 512px, no matter how small the face. 7s intervals give good
+#     temporal coverage with minimal Qwen cost.
+#
+#   - Gender modes: need to see faces clearly enough for the VLM to
+#     classify gender. At 512px, faces are ~10px tall on typical CCTV
+#     footage — too small for reliable classification. At 768px they're
+#     ~15px — still marginal but meaningfully better. 1024px (~20px) is
+#     better still, but the vision-token cost is 3.7x that of 512px for
+#     maybe a small accuracy gain. 768px is the sweet spot.
+#
+# Each config is a dict with four keys:
+#   interval_seconds : target gap between sampled frames
+#   min_frames       : always sample at least this many
+#   max_frames       : never sample more than this
+#   width            : downscale width in pixels
 
-FRAME_INTERVAL_SECONDS = 7
-MIN_FRAMES = 4
-MAX_FRAMES = 12
-FRAME_WIDTH = 512
+FRAME_CONFIG_PERSON = {
+    "interval_seconds": 7,
+    "min_frames": 4,
+    "max_frames": 12,
+    "width": 512,
+}
+
+FRAME_CONFIG_GENDER = {
+    "interval_seconds": 4,
+    "min_frames": 8,
+    "max_frames": 16,
+    "width": 768,
+}
 
 
 # =============================================================================
@@ -111,8 +138,7 @@ DELETE_FILES = False
 LOG_TO_FILE = True
 
 # If True, also write a machine-readable JSON summary at the end of each
-# run: video names, verdicts, timings, token usage. Useful for comparing
-# runs programmatically.
+# run: video names, verdicts, timings, token usage.
 LOG_JSON_SUMMARY = True
 
 

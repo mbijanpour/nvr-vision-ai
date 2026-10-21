@@ -10,6 +10,10 @@ Modes:
   1. Person detection    — keep videos containing any human
   2. Female detection    — keep videos containing a female
   3. Male detection      — keep videos containing a male
+
+Each mode uses its own frame config (see config/settings.py):
+  - Person mode: 512px, 7s interval
+  - Gender modes: 768px, 4s interval
 ================================================================================
 """
 
@@ -32,6 +36,8 @@ from config.settings import (
     DELETE_FILES,
     MODEL_PATH,
     LOGS_DIR,
+    FRAME_CONFIG_PERSON,
+    FRAME_CONFIG_GENDER,
 )
 from src.analytics import stats
 from src.banner import C, cprint, section_header, print_banner
@@ -134,7 +140,7 @@ def _print_male_result(result, bucket, is_delete):
 # Mode registry
 # =============================================================================
 # To add a new mode later (e.g. face recognition), add one entry here.
-# Nothing else in cli.py needs to change.
+# The frame_config key is used only for the run-header display.
 
 MODES = {
     "1": {
@@ -143,6 +149,7 @@ MODES = {
         "pipeline_fn": check_video_person,
         "classify_fn": _classify_person,
         "print_result": _print_person_result,
+        "frame_config": FRAME_CONFIG_PERSON,
     },
     "2": {
         "name": "Female detection",
@@ -150,6 +157,7 @@ MODES = {
         "pipeline_fn": check_video_gender,
         "classify_fn": _classify_female,
         "print_result": _print_female_result,
+        "frame_config": FRAME_CONFIG_GENDER,
     },
     "3": {
         "name": "Male detection",
@@ -157,6 +165,7 @@ MODES = {
         "pipeline_fn": check_video_male,
         "classify_fn": _classify_male,
         "print_result": _print_male_result,
+        "frame_config": FRAME_CONFIG_GENDER,
     },
 }
 
@@ -199,8 +208,11 @@ def _show_menu():
 
     cprint("  Modes:", C.BRIGHT_WHITE, bold=True)
     for key, mode in MODES.items():
+        cfg = mode["frame_config"]
         cprint(f"  [{key}] {mode['name']}", C.WHITE)
         cprint(f"        {mode['description']}", C.DIM)
+        cprint(f"        {cfg['width']}px, every {cfg['interval_seconds']}s, "
+               f"{cfg['min_frames']}-{cfg['max_frames']} frames", C.DIM)
 
     print()
     cprint("  [d] Toggle delete mode", C.WHITE)
@@ -258,6 +270,11 @@ def _confirm_run(mode, folder):
     cprint(f"  Mode        : {mode['name']}", C.WHITE)
     cprint(f"  Folder      : {folder}", C.WHITE)
     cprint(f"  Videos found: {len(videos)}", C.WHITE)
+
+    cfg = mode["frame_config"]
+    cprint(f"  Frame config: {cfg['width']}px, every {cfg['interval_seconds']}s, "
+           f"{cfg['min_frames']}-{cfg['max_frames']} frames", C.CYAN)
+
     delete_color = C.BRIGHT_RED if _delete_mode else C.BRIGHT_GREEN
     delete_str = "ON  (WILL DELETE)" if _delete_mode else "OFF (dry run)"
     cprint(f"  Delete mode : {delete_str}", delete_color, bold=True)
@@ -292,12 +309,16 @@ def _run_batch(folder, yolo_model, mode):
     stats.reset()
     buckets = {}   # bucket_name -> [filenames]
 
+    cfg = mode["frame_config"]
+
     print()
     cprint(f"Found {len(videos)} video(s) in {folder}",
            C.BRIGHT_WHITE, bold=True)
     cprint(f"Mode          : {mode['name']}", C.MAGENTA)
     cprint(f"YOLO model    : {MODEL_PATH.name} (conf >= {YOLO_CONF_THRESHOLD})",
            C.BLUE)
+    cprint(f"Frame config  : {cfg['width']}px, every {cfg['interval_seconds']}s, "
+           f"{cfg['min_frames']}-{cfg['max_frames']} frames", C.CYAN)
     delete_color = C.BRIGHT_RED if _delete_mode else C.BRIGHT_GREEN
     delete_str = "ON (will delete)" if _delete_mode else "OFF (dry run)"
     cprint(f"Delete mode   : {delete_str}", delete_color, bold=True)
@@ -343,6 +364,7 @@ def _run_batch(folder, yolo_model, mode):
         "delete_mode": _delete_mode,
         "qwen_model": LM_STUDIO_MODEL,
         "yolo_model": MODEL_PATH.name if MODEL_PATH else None,
+        "frame_config": cfg,
         "total_videos": len(videos),
         "buckets": buckets,
         "wall_clock_seconds": round(pipeline_elapsed, 2),

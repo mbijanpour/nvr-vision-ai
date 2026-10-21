@@ -7,6 +7,10 @@ Three modes:
   - check_video_person() : returns True / False / None
   - check_video_gender() : returns "female" / "male" / "empty" / None
   - check_video_male()   : returns "male" / "female" / "empty" / None
+
+Each mode uses its own frame-sampling config from config/settings.py:
+  - Person mode uses FRAME_CONFIG_PERSON (512px, 7s interval)
+  - Gender modes share FRAME_CONFIG_GENDER (768px, 4s interval)
 ================================================================================
 """
 
@@ -16,10 +20,8 @@ from pathlib import Path
 from PIL import Image
 
 from config.settings import (
-    FRAME_INTERVAL_SECONDS,
-    MIN_FRAMES,
-    MAX_FRAMES,
-    FRAME_WIDTH,
+    FRAME_CONFIG_PERSON,
+    FRAME_CONFIG_GENDER,
     VIDEO_EXTENSIONS,
 )
 from src.analytics import stats
@@ -29,19 +31,29 @@ from src.video import get_video_duration, stream_frames
 from src.vlm import qwen_confirm_person, qwen_classify_gender, qwen_classify_male
 
 
-def _compute_frame_plan(duration):
+def _compute_frame_plan(duration, frame_cfg):
     """
     Decide how many frames to sample and at what interval.
+
+    Args:
+        duration  : video length in seconds
+        frame_cfg : dict with interval_seconds, min_frames, max_frames
 
     Returns (num_frames, interval_seconds) or None if duration is invalid.
     """
     if duration is None or duration <= 0:
         return None
-    if duration <= FRAME_INTERVAL_SECONDS * MIN_FRAMES:
-        num_frames = MIN_FRAMES
+
+    target_interval = frame_cfg["interval_seconds"]
+    min_frames      = frame_cfg["min_frames"]
+    max_frames      = frame_cfg["max_frames"]
+
+    if duration <= target_interval * min_frames:
+        num_frames = min_frames
     else:
-        num_frames = int(duration / FRAME_INTERVAL_SECONDS) + 1
-        num_frames = min(num_frames, MAX_FRAMES)
+        num_frames = int(duration / target_interval) + 1
+        num_frames = min(num_frames, max_frames)
+
     return (num_frames, duration / num_frames)
 
 
@@ -49,7 +61,8 @@ def check_video_person(video_path, yolo_model):
     """
     Person mode: does this video contain any human?
 
-    Short-circuits on the first Qwen "Yes".
+    Short-circuits on the first Qwen "Yes". Uses FRAME_CONFIG_PERSON
+    (512px, 7s interval) — person detection does not need high resolution.
 
     Returns:
         True   -> at least one frame confirmed a person
@@ -57,18 +70,19 @@ def check_video_person(video_path, yolo_model):
         None   -> analysis failed (caller should keep the file)
     """
     duration = get_video_duration(video_path)
-    plan = _compute_frame_plan(duration)
+    plan = _compute_frame_plan(duration, FRAME_CONFIG_PERSON)
     if plan is None:
         cprint("    Could not determine video duration.", C.YELLOW)
         return None
     num_frames, interval = plan
+    width = FRAME_CONFIG_PERSON["width"]
 
     cprint(f"    Duration {duration:.1f}s -> {num_frames} frames "
-           f"(every {interval:.1f}s, {FRAME_WIDTH}px wide, streamed)", C.DIM)
+           f"(every {interval:.1f}s, {width}px wide, streamed)", C.DIM)
 
     frame_count = 0
     for frame_idx, jpeg_bytes in enumerate(
-        stream_frames(video_path, num_frames, interval, FRAME_WIDTH), 1
+        stream_frames(video_path, num_frames, interval, width), 1
     ):
         frame_count += 1
         stats.frames_extracted += 1
@@ -114,6 +128,10 @@ def _check_video_gender_impl(video_path, yolo_model, target, opposite, classify_
     """
     Shared implementation for female/male modes.
 
+    Uses FRAME_CONFIG_GENDER (768px, 4s interval) — gender classification
+    needs larger faces than person detection, so it runs at higher
+    resolution and with more frames per video.
+
     Args:
         target       : "female" or "male" — the gender we want to keep
         opposite     : the other gender
@@ -129,21 +147,22 @@ def _check_video_gender_impl(video_path, yolo_model, target, opposite, classify_
         target | opposite | "empty" | None
     """
     duration = get_video_duration(video_path)
-    plan = _compute_frame_plan(duration)
+    plan = _compute_frame_plan(duration, FRAME_CONFIG_GENDER)
     if plan is None:
         cprint("    Could not determine video duration.", C.YELLOW)
         return None
     num_frames, interval = plan
+    width = FRAME_CONFIG_GENDER["width"]
 
     cprint(f"    Duration {duration:.1f}s -> {num_frames} frames "
-           f"(every {interval:.1f}s, {FRAME_WIDTH}px wide, streamed)", C.DIM)
+           f"(every {interval:.1f}s, {width}px wide, streamed)", C.DIM)
 
     frame_count = 0
     saw_opposite = False
     saw_ambiguous = False
 
     for frame_idx, jpeg_bytes in enumerate(
-        stream_frames(video_path, num_frames, interval, FRAME_WIDTH), 1
+        stream_frames(video_path, num_frames, interval, width), 1
     ):
         frame_count += 1
         stats.frames_extracted += 1
