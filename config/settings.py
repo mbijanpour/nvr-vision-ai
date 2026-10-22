@@ -162,6 +162,10 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 MODELS_DIR   = PROJECT_ROOT / "models"
 LOGS_DIR     = PROJECT_ROOT / "logs"
 
+# Where the per-run .log and .json files live. Kept in their own subfolder
+# so logs/ holds only three directories: last_folder/, matches/, run_logs/.
+# See src/logging_setup.py.
+RUN_LOGS_DIR = LOGS_DIR / "run_logs"
 
 # =============================================================================
 # MODEL PATH RESOLUTION
@@ -174,6 +178,7 @@ _MODEL_CANDIDATES = [
 ]
 
 MODEL_PATH = next((p for p in _MODEL_CANDIDATES if p.exists()), None)
+
 
 # =============================================================================
 # FACE RECOGNITION (MODE 4)
@@ -220,8 +225,82 @@ FACE_DETECTION_THRESHOLD = 0.5
 # 1280x1280: ~4x slower, marginal gain over 1024
 FACE_DET_SIZE = (1024, 1024)
 
+# SCRFD detection size for REFERENCE PHOTOS. Hand-curated photos have
+# larger, clearer faces, so the smaller 640 size is more reliable —
+# empirical testing shows SCRFD at 1024 occasionally misses clear faces
+# that 640 catches. References are embedded once per session, so this
+# costs nothing in runtime.
+REFERENCE_DET_SIZE = (640, 640)
+
 # Minimum face short-edge size in pixels for a face to be considered
 # usable. Below this, ArcFace accuracy degrades sharply. Faces smaller
 # than this are still embedded and compared (using the minimum effective
 # threshold), but their scores are less reliable.
 MIN_FACE_SIZE_PX = 25
+
+
+# =============================================================================
+# HAIR COLOR MATCHING (MODE 4, SECONDARY FLAG + CSV LOGGING)
+# =============================================================================
+# Two distinct features live in this section:
+#
+#   1. CSV logging (observation only): every person crop gets a row in
+#      hair_stats.csv recording its hair hue and how much of its head
+#      region matches the target's hair color. No decision is made.
+#
+#   2. Video-level flag (secondary bucket): if enough frames in a video
+#      contain a person whose hair matches the target, the whole video is
+#      placed in the "hair matched" bucket. This is a SEPARATE bucket from
+#      face matches — you review them in whatever order you prefer.
+#
+# Both features run only in Mode 4. Both are flag-only; nothing is ever
+# deleted based on hair.
+#
+# The threshold is generous because hair is a weak signal (warm-toned walls
+# and clothing can match). The temporal vote (HAIR_MATCH_MIN_FRAMES) filters
+# out single-frame noise. Expect ~10-15% false positives in the hair bucket;
+# those are caught by manual review.
+
+# --- Feature 1: CSV logging ---
+
+# Master switch for hair logging and hair-based flagging.
+# If False, Mode 4 behaves exactly as before (face only, no hair_stats.csv).
+HAIR_LOG_ENABLED = True
+
+# Head region = top N% of the YOLO person bounding box. 0.30 covers the
+# hair of a standing person in a typical CCTV view.
+HAIR_HEAD_REGION_PCT = 0.30
+
+# Reference hair extraction: top N% of each reference photo. Reference
+# photos are headshots or close-ups, so 0.15 almost always captures hair.
+HAIR_REFERENCE_REGION_PCT = 0.15
+
+# Hue tolerance in degrees on OpenCV's 0-179 scale. 25 = ~50° of the
+# color wheel. Wider = looser match, more rows land high in the CSV and
+# more videos get flagged. Narrower = tighter match, fewer false positives.
+HAIR_HUE_TOLERANCE = 25
+
+# Minimum saturation (0-255). Filters out grey/white pixels which have
+# no meaningful hue.
+HAIR_MIN_SATURATION = 60
+
+# Minimum brightness (0-255). Filters out near-black shadow pixels
+# where hue is unreliable.
+HAIR_MIN_VALUE = 40
+
+# How many top hair_frac candidates to print at the end of the run,
+# in addition to the CSV. 0 = silent, only write the CSV.
+HAIR_LOG_TOP_N = 10
+
+# --- Feature 2: video-level hair flag ---
+
+# Minimum fraction of head pixels that must fall within the target's hue
+# band for a single crop to count as a hair match. 0.95 = "at least 95%
+# of qualifying head pixels match the target hue" — very strict, so most
+# warm-toned surfaces (walls, clothing) don't cross the line.
+HAIR_MATCH_THRESHOLD = 0.95
+
+# Temporal voting: require this many distinct frames with a hair match
+# before the entire video is placed in the "hair matched" bucket.
+# Suppresses single-frame noise (a blurry frame, a coincidental background).
+HAIR_MATCH_MIN_FRAMES = 3

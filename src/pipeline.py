@@ -7,16 +7,27 @@ Four modes:
   - check_video_person()      : returns True / False / None
   - check_video_gender()      : returns "female" / "male" / "empty" / None
   - check_video_male()        : returns "male" / "female" / "empty" / None
-  - check_video_face_target() : returns "target_found" / "no_target" /
-                                "empty" / None
+  - check_video_face_target() : returns one of:
+        "target_found"      — face match (high confidence)
+        "target_found_hair" — hair match only (medium confidence)
+        "no_target"         — person detected, nothing matched
+        "empty"             — no person detected
+        None                — analysis error (caller keeps the file)
 
 Each mode uses its own frame-sampling config from config/settings.py:
   - Person mode : FRAME_CONFIG_PERSON  (512px, 7s interval)
   - Gender modes: FRAME_CONFIG_GENDER  (768px, 4s interval)
   - Target mode : FRAME_CONFIG_FACE    (1920px, 4s interval)
 
-Mode 4 (target face match) does not use Qwen. It uses YOLO for person
-detection and InsightFace for face recognition. LM Studio is not required.
+Mode 4 does not use Qwen. It uses YOLO for person detection and
+InsightFace for face recognition. LM Studio is not required.
+
+Mode 4 has two-tier output:
+  - Face match short-circuits — the moment a face crosses the size-scaled
+    threshold, the video is flagged as "target_found" and scanning stops.
+  - Hair match does NOT short-circuit — a hair signal alone is weaker, so
+    we count how many frames have a hair match and only flag the whole
+    video at the end if the count reaches HAIR_MATCH_MIN_FRAMES.
 ================================================================================
 """
 
@@ -33,11 +44,14 @@ from config.settings import (
     FRAME_CONFIG_FACE,
     YOLO_CONF_THRESHOLD,
     VIDEO_EXTENSIONS,
+    HAIR_MATCH_THRESHOLD,
+    HAIR_MATCH_MIN_FRAMES,
 )
 from src.analytics import stats
 from src.banner import C, cprint
 from src.detectors.person import yolo_detect_person
 from src.face import match_person, effective_threshold
+from src.hair import hair_match_score
 from src.video import get_video_duration, stream_frames
 from src.vlm import qwen_confirm_person, qwen_classify_gender, qwen_classify_male
 
@@ -50,7 +64,8 @@ def _compute_frame_plan(duration, frame_cfg):
         duration  : video length in seconds
         frame_cfg : dict with interval_seconds, min_frames, max_frames
 
-    Returns (num_frames, interval_seconds) or None if duration is invalid.
+    Returns:
+        tuple: (num_frames, interval_seconds), or None if duration is invalid.
     """
     if duration is None or duration <= 0:
         return None
@@ -79,10 +94,14 @@ def check_video_person(video_path, yolo_model):
     Short-circuits on the first Qwen "Yes". Uses FRAME_CONFIG_PERSON
     (512px, 7s interval) — person detection does not need high resolution.
 
+    Args:
+        video_path : path to the video file
+        yolo_model : loaded YOLO model (used only to gate Qwen calls)
+
     Returns:
-        True   -> at least one frame confirmed a person
-        False  -> no frame produced a confirmed person
-        None   -> analysis failed (caller should keep the file)
+        True   — at least one frame confirmed a person
+        False  — no frame produced a confirmed person
+        None   — analysis failed (caller should keep the file)
     """
     duration = get_video_duration(video_path)
     plan = _compute_frame_plan(duration, FRAME_CONFIG_PERSON)
@@ -147,14 +166,7 @@ def _check_video_gender_impl(video_path, yolo_model, target, opposite, classify_
     """
     Shared implementation for female/male modes.
 
-    Uses FRAME_CONFIG_GENDER (768px, 4s interval) — gender classification
-    needs larger faces than person detection, so it runs at higher
-    resolution and with more frames per video.
-
-    Args:
-        target       : "female" or "male" — the gender we want to keep
-        opposite     : the other gender
-        classify_fn  : qwen_classify_gender or qwen_classify_male
+    Uses FRAME_CONFIG_GENDER (768px, 4s interval).
 
     Aggregation policy (any-target-wins):
       - Short-circuit the moment Qwen says `target`.
@@ -162,8 +174,15 @@ def _check_video_gender_impl(video_path, yolo_model, target, opposite, classify_
         the target gender.
       - Any ambiguity keeps the file (fail-safe).
 
+    Args:
+        video_path   : path to the video file
+        yolo_model   : loaded YOLO model
+        target       : "female" or "male" — the gender we want to keep
+        opposite     : the other gender
+        classify_fn  : qwen_classify_gender or qwen_classify_male
+
     Returns:
-        target | opposite | "empty" | None
+        str or None — target | opposite | "empty" | None
     """
     duration = get_video_duration(video_path)
     plan = _compute_frame_plan(duration, FRAME_CONFIG_GENDER)
@@ -239,11 +258,12 @@ def check_video_gender(video_path, yolo_model):
     """
     Female mode: does this video contain a female?
 
+    Args:
+        video_path : path to the video file
+        yolo_model : loaded YOLO model
+
     Returns:
-        "female" -> at least one frame confirmed a female (KEEP)
-        "male"   -> only males confirmed, no female, no ambiguity
-        "empty"  -> no person detected in any frame
-        None     -> analysis failed or ambiguous (caller keeps file)
+        str or None — "female" (KEEP) | "male" | "empty" | None
     """
     return _check_video_gender_impl(
         video_path, yolo_model, "female", "male", qwen_classify_gender
@@ -254,11 +274,12 @@ def check_video_male(video_path, yolo_model):
     """
     Male mode: does this video contain a male?
 
+    Args:
+        video_path : path to the video file
+        yolo_model : loaded YOLO model
+
     Returns:
-        "male"   -> at least one frame confirmed a male (KEEP)
-        "female" -> only females confirmed, no male, no ambiguity
-        "empty"  -> no person detected in any frame
-        None     -> analysis failed or ambiguous (caller keeps file)
+        str or None — "male" (KEEP) | "female" | "empty" | None
     """
     return _check_video_gender_impl(
         video_path, yolo_model, "male", "female", qwen_classify_male
@@ -266,7 +287,7 @@ def check_video_male(video_path, yolo_model):
 
 
 # =============================================================================
-# Mode 4 — Target face match (flag-only, never deletes)
+# Mode 4 — Target match (face OR hair, flag-only, never deletes)
 # =============================================================================
 
 def _crop_person(frame_bgr, box, pad_top_pct=0.05):
@@ -276,7 +297,13 @@ def _crop_person(frame_bgr, box, pad_top_pct=0.05):
     Adds a small top pad because heads are often near or at the top
     edge of the YOLO box, and SCRFD benefits from a little headroom.
 
-    Returns the cropped BGR numpy array, or None if the box is degenerate.
+    Args:
+        frame_bgr    : full-resolution BGR frame
+        box          : YOLO bounding box as [x1, y1, x2, y2]
+        pad_top_pct  : fraction of box height to pad the top
+
+    Returns:
+        numpy.ndarray (BGR crop), or None if the box is degenerate.
     """
     h, w = frame_bgr.shape[:2]
     x1, y1, x2, y2 = box.astype(int)
@@ -290,28 +317,77 @@ def _crop_person(frame_bgr, box, pad_top_pct=0.05):
     return frame_bgr[y1:y2, x1:x2]
 
 
+def _save_match_crop(crop_bgr, matches_dir, filename, label):
+    """
+    Save a BGR crop to matches_dir/<filename>. Best-effort; never raises.
+
+    Args:
+        crop_bgr    : numpy BGR array to save as JPEG
+        matches_dir : destination directory (created if missing)
+        filename    : JPEG filename
+        label       : short string for warning messages ("face" / "hair")
+    """
+    if matches_dir is None or crop_bgr is None:
+        return
+    try:
+        matches_dir = Path(matches_dir)
+        matches_dir.mkdir(parents=True, exist_ok=True)
+        rgb = crop_bgr[:, :, ::-1]
+        Image.fromarray(rgb).save(str(matches_dir / filename), quality=90)
+    except Exception as e:
+        cprint(f"      WARN: could not save {label} crop: {e}", C.YELLOW)
+
+
 def check_video_face_target(video_path, yolo_model,
                             target_embedding, face_app,
-                            threshold=0.5, matches_dir=None):
+                            threshold=0.5, matches_dir=None,
+                            hair_signature=None, hair_log=None):
     """
-    Target mode: does this video contain a specific person (by face)?
+    Target mode: does this video contain the target (face OR hair)?
 
-    Uses YOLO for person detection, then SCRFD + ArcFace for face
-    recognition. Qwen is not used. LM Studio is not required.
+    Uses YOLO for person detection, InsightFace for face recognition,
+    and HSV hue analysis on head regions for hair color matching. Qwen
+    is not used; LM Studio is not required.
 
-    Short-circuits on the first match. Saves the matching person crop
-    to matches_dir if provided (for visual verification).
+    Aggregation policy (two tiers, face wins on ties):
 
-    Aggregation policy (any-match-wins):
-      - Any single person in any single frame matching the target
-        flags the whole video.
-      - Scanning stops the moment a match is found.
+      Face match (high confidence):
+        - Short-circuits on the first face match.
+        - Returns "target_found" immediately.
+        - Saves the matching face crop to matches_dir.
+
+      Hair match (medium confidence):
+        - Does NOT short-circuit; the loop keeps running to look for
+          a face match later.
+        - A frame counts as "hair matched" if at least one person crop
+          in that frame exceeds HAIR_MATCH_THRESHOLD.
+        - At end of video, if hair_match_frames >= HAIR_MATCH_MIN_FRAMES,
+          returns "target_found_hair".
+        - Saves the highest hair_frac crop from the video to matches_dir
+          (prefixed with "HAIR_" so it's easy to distinguish).
+
+      Hair logging (CSV, observation only):
+        - If hair_log is a list, every person crop appends one row.
+        - This is independent of the two tiers above; you get the CSV
+          whether or not the video was flagged.
+
+    Args:
+        video_path      : path to the video file
+        yolo_model      : loaded YOLO model
+        target_embedding: averaged ArcFace embedding of the target
+        face_app        : loaded InsightFace FaceAnalysis (footage model)
+        threshold       : base ArcFace cosine threshold
+        matches_dir     : folder to save matched crops (None = don't save)
+        hair_signature  : dict from build_hair_signature(), or None
+        hair_log        : list to append hair rows to, or None
 
     Returns:
-        "target_found" -> at least one frame matched the target
-        "no_target"    -> at least one person detected, no match
-        "empty"        -> no person detected in any frame
-        None           -> analysis error (caller keeps the file)
+        str or None:
+            "target_found"      — face match (high confidence)
+            "target_found_hair" — hair match only (medium confidence)
+            "no_target"         — person detected, nothing matched
+            "empty"             — no person detected in any frame
+            None                — analysis error (caller keeps the file)
     """
     duration = get_video_duration(video_path)
     plan = _compute_frame_plan(duration, FRAME_CONFIG_FACE)
@@ -326,6 +402,15 @@ def check_video_face_target(video_path, yolo_model,
 
     frame_count = 0
     persons_total = 0
+    video_name = Path(video_path).name
+    video_stem = Path(video_path).stem
+
+    # Hair-match tracking across the whole video.
+    # `hair_match_frames` counts DISTINCT frames with at least one
+    # qualifying hair match. `best_hair` remembers the strongest match
+    # (by fraction) so we can save the most convincing crop.
+    hair_match_frames = 0
+    best_hair = None   # (frame_idx, person_idx, crop_bgr, fraction, hue)
 
     for frame_idx, jpeg_bytes in enumerate(
         stream_frames(video_path, num_frames, interval, width), 1
@@ -372,59 +457,130 @@ def check_video_face_target(video_path, yolo_model,
                f"({yolo_elapsed*1000:.0f} ms) -> face matching...",
                C.BRIGHT_YELLOW, bold=True)
 
+        frame_had_hair_match = False
+
         for person_idx, box in enumerate(person_boxes, 1):
             crop = _crop_person(frame_bgr, box)
             if crop is None:
                 continue
 
+            # Face match (highest confidence — short-circuits).
             matched, method, score, face_size = match_person(
                 crop, target_embedding, face_app, threshold
             )
 
+            # Hair scoring — independent of face, runs on every crop.
+            hair_info = {"fraction": 0.0, "hue": None, "qualifying_pixels": 0}
+            if hair_signature is not None:
+                hair_info = hair_match_score(crop, hair_signature)
+
+            hair_hue = hair_info["hue"]
+            hair_frac = round(hair_info["fraction"], 4)
+            hair_hue_str = round(hair_hue, 2) if hair_hue is not None else ""
+
+            # Update hair-match tracking if this crop crosses the threshold.
+            if hair_signature is not None and hair_frac >= HAIR_MATCH_THRESHOLD:
+                frame_had_hair_match = True
+                if best_hair is None or hair_frac > best_hair[3]:
+                    best_hair = (frame_idx, person_idx, crop.copy(),
+                                 hair_frac, hair_hue)
+
+            # --- No face detected in this crop ---
             if face_size == 0:
                 cprint(f"      person {person_idx}: no face detected", C.DIM)
+
+                if hair_log is not None:
+                    hair_log.append({
+                        "video": video_name,
+                        "frame": frame_idx,
+                        "person": person_idx,
+                        "face_px": 0,
+                        "face_score": "",
+                        "hair_hue": hair_hue_str,
+                        "hair_frac": hair_frac,
+                        "matched": False,
+                    })
                 continue
 
             stats.faces_detected += 1
             eff = effective_threshold(threshold, face_size)
 
+            # --- Face match — short-circuit, save, return ---
             if matched:
                 stats.matches_found += 1
-                cprint(f"      person {person_idx}: MATCH "
+                cprint(f"      person {person_idx}: FACE MATCH "
                        f"(sim {score:.3f}, face {face_size}px, "
                        f"eff thresh {eff:.3f}) "
                        f"-- keep, stop scanning",
                        C.BRIGHT_GREEN, bold=True)
 
-                # Save the matching person crop for visual verification.
-                if matches_dir is not None:
-                    try:
-                        matches_dir = Path(matches_dir)
-                        matches_dir.mkdir(parents=True, exist_ok=True)
-                        fname = (
-                            f"{Path(video_path).stem}"
-                            f"__f{frame_idx}__p{person_idx}"
-                            f"__sim{score:.3f}__{face_size}px.jpg"
-                        )
-                        rgb = crop[:, :, ::-1]
-                        Image.fromarray(rgb).save(
-                            str(matches_dir / fname), quality=90
-                        )
-                    except Exception as e:
-                        cprint(f"      WARN: could not save match crop: {e}",
-                               C.YELLOW)
+                if hair_log is not None:
+                    hair_log.append({
+                        "video": video_name,
+                        "frame": frame_idx,
+                        "person": person_idx,
+                        "face_px": face_size,
+                        "face_score": round(score, 4),
+                        "hair_hue": hair_hue_str,
+                        "hair_frac": hair_frac,
+                        "matched": True,
+                    })
 
+                _save_match_crop(
+                    crop, matches_dir,
+                    f"{video_stem}__f{frame_idx}__p{person_idx}"
+                    f"__FACE__sim{score:.3f}__{face_size}px.jpg",
+                    label="face",
+                )
                 return "target_found"
 
-            cprint(f"      person {person_idx}: no match "
+            # --- No face match — keep scanning ---
+            cprint(f"      person {person_idx}: no face match "
                    f"(sim {score:.3f}, face {face_size}px, "
                    f"eff thresh {eff:.3f})", C.DIM)
+
+            if hair_log is not None:
+                hair_log.append({
+                    "video": video_name,
+                    "frame": frame_idx,
+                    "person": person_idx,
+                    "face_px": face_size,
+                    "face_score": round(score, 4),
+                    "hair_hue": hair_hue_str,
+                    "hair_frac": hair_frac,
+                    "matched": False,
+                })
+
+        # Temporal vote: a frame counts once, regardless of how many
+        # person crops inside it matched hair.
+        if frame_had_hair_match:
+            hair_match_frames += 1
 
     if frame_count == 0:
         cprint("    No frames could be streamed.", C.YELLOW)
         return None
     if persons_total == 0:
         return "empty"
+
+    # --- End-of-video: did hair accumulate enough evidence? ---
+    if (hair_signature is not None
+            and hair_match_frames >= HAIR_MATCH_MIN_FRAMES
+            and best_hair is not None):
+        frame_idx, person_idx, crop, frac, hue = best_hair
+        stats.hair_matches_found += 1
+        cprint(f"    HAIR MATCH in {hair_match_frames} frame(s) "
+               f"(threshold {HAIR_MATCH_MIN_FRAMES}) -- secondary flag",
+               C.BRIGHT_CYAN, bold=True)
+
+        hue_part = f"{int(hue)}" if hue is not None else "na"
+        _save_match_crop(
+            crop, matches_dir,
+            f"{video_stem}__f{frame_idx}__p{person_idx}"
+            f"__HAIR__frac{frac:.3f}__hue{hue_part}.jpg",
+            label="hair",
+        )
+        return "target_found_hair"
+
     return "no_target"
 
 
@@ -438,6 +594,12 @@ def find_videos(folder):
 
     Matches both lowercase and uppercase extensions. Only scans the top
     level; does not recurse into subfolders.
+
+    Args:
+        folder : Path to the folder to scan
+
+    Returns:
+        list[Path]: sorted, de-duplicated list of matching files
     """
     videos = []
     for ext in VIDEO_EXTENSIONS:

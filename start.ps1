@@ -1,20 +1,15 @@
 # ============================================================================
 # Umbrella Security Solutions - CCTV scanner launcher
 # ============================================================================
-# Runs the interactive menu. Folder is optional.
+# Runs the interactive menu. Folder path is prompted after mode selection.
 #
 # Usage:
-#   .\start.ps1                      -> menu, prompt for folder
-#   .\start.ps1 "FOLDER_PATH"        -> menu, folder pre-filled
+#   .\start.ps1
 # ============================================================================
-
-param(
-    [Parameter(Mandatory = $false, Position = 0, HelpMessage = "Optional folder")]
-    [string]$Folder = ""
-)
 
 $venvPython = Join-Path $PSScriptRoot "venv\Scripts\python.exe"
 
+# Fail fast if the venv is missing.
 if (-not (Test-Path $venvPython)) {
     Write-Host ""
     Write-Host "ERROR: Virtual environment not found." -ForegroundColor Red
@@ -29,15 +24,7 @@ if (-not (Test-Path $venvPython)) {
     exit 1
 }
 
-if ($Folder -and -not (Test-Path $Folder -PathType Container)) {
-    Write-Host ""
-    Write-Host "ERROR: '$Folder' is not a folder." -ForegroundColor Red
-    Write-Host ""
-    exit 1
-}
-
-if ($Folder) {
-    & $venvPython -m src.cli $Folder
-} else {
-    & $venvPython -m src.cli
-}
+# Run the pipeline.
+#   -m src.cli  tells Python to treat 'src' as a package so all the
+#               internal 'from src.xxx import ...' statements resolve.
+& $venvPython -m src.cli

@@ -3,19 +3,35 @@
 Entry point: interactive menu-driven CLI for the CCTV pipeline.
 
 Run:
-    python -m src.cli                 -> menu, prompt for folder
-    python -m src.cli <folder>        -> menu, folder pre-filled
+    python -m src.cli
 
 Modes:
   1. Person detection    — keep videos containing any human
   2. Female detection    — keep videos containing a female
   3. Male detection      — keep videos containing a male
-  4. Target face match   — flag videos containing a specific person
-                           (flag-only; never deletes)
+  4. Target match        — flag videos containing a specific person
+                           by FACE (high confidence) or by HAIR (medium
+                           confidence). Flag only — never deletes.
 
-Modes 1–3 require LM Studio. Mode 4 does not — it uses only YOLO and
-InsightFace. If LM Studio is unavailable at startup, the menu still
-opens but modes 1–3 are marked as unavailable.
+Startup only verifies the YOLO model file exists and prints the menu.
+Expensive resources are loaded lazily, on first use:
+
+  - LM Studio / Qwen   : checked when a mode with needs_qwen=True is selected.
+                          Re-checked on the next attempt after a failure.
+  - YOLO model         : loaded when any mode is selected. Cached after
+                          first load.
+  - InsightFace models : loaded only in Mode 4, one for reference photos
+                          and one for footage crops (different det_sizes).
+
+Mode 4 output has TWO confidence tiers:
+  - "matched"       — face match (high confidence, review first)
+  - "matched_hair"  — hair match only (medium confidence, verify by eye)
+Both tiers save crops to the run's matches folder. Face crops are prefixed
+with "FACE"; hair crops are prefixed with "HAIR". A hair_stats.csv file is
+also written for manual sorting.
+
+The folder path is always prompted after the mode (and target photos, for
+mode 4) is selected. No path is accepted at the command line.
 ================================================================================
 """
 
@@ -42,6 +58,8 @@ from config.settings import (
     FRAME_CONFIG_GENDER,
     FRAME_CONFIG_FACE,
     FACE_MATCH_THRESHOLD,
+    HAIR_LOG_ENABLED,
+    HAIR_LOG_TOP_N,
 )
 from src.analytics import stats
 from src.banner import C, cprint, section_header, print_banner
@@ -53,6 +71,7 @@ from src.pipeline import (
     check_video_face_target,
     find_videos,
 )
+from src.hair import build_hair_signature
 from src.vlm import check_lm_studio
 
 
@@ -60,35 +79,130 @@ IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".bmp", ".webp")
 
 
 # =============================================================================
-# Module-level state
+# Module-level state (all lazy caches)
 # =============================================================================
 
 # Delete mode is SESSION-ONLY. It never persists to disk. Every fresh
 # start begins in dry-run, no matter what happened in the previous session.
 _delete_mode = DELETE_FILES
 
-# Whether LM Studio was reachable at startup. Modes 1–3 need it; mode 4 does not.
-_lm_studio_ok = False
+# LM Studio status. None = not checked yet; True = confirmed working;
+# False = last check failed (re-checked on next mode that needs it).
+_lm_studio_ok = None
 
-# Lazy-loaded InsightFace model. Only initialized when mode 4 is first used.
-_face_app_cache = None
+# Cached models, loaded on first use and kept for the rest of the session.
+_yolo_model_cache = None          # YOLO — used by every mode
+_face_app_cache = None            # InsightFace footage model (mode 4)
+_face_app_ref_cache = None        # InsightFace reference model (mode 4)
+
+
+# =============================================================================
+# Lazy model loaders
+# =============================================================================
+
+def _get_yolo_model():
+    """
+    Return the shared YOLO model, loading it on first use and caching it
+    for the rest of the session.
+
+    Every mode needs YOLO, so this is called from the main loop after the
+    mode's other preconditions (LM Studio for modes 1-3) have been checked.
+    Doing it in this order means a failed LM Studio check leaves YOLO
+    unloaded — no wasted GPU memory or startup time.
+
+    Returns:
+        YOLO model, or None if MODEL_PATH was not resolved at startup
+        (which would already have caused an early exit).
+    """
+    global _yolo_model_cache
+    if _yolo_model_cache is not None:
+        return _yolo_model_cache
+    if MODEL_PATH is None:
+        return None
+
+    cprint(f"[+] Loading YOLO model from: {MODEL_PATH}", C.GREEN)
+    from ultralytics import YOLO
+    _yolo_model_cache = YOLO(str(MODEL_PATH))
+    return _yolo_model_cache
 
 
 def _get_face_app():
     """
-    Return the shared InsightFace FaceAnalysis instance, loading it on
-    first use and caching it for the rest of the session.
+    Return the FOOTAGE face model (det_size=FACE_DET_SIZE), loading it
+    on first use and caching it for the rest of the session.
 
-    The buffalo_l model (~280 MB) downloads on the very first call and is
-    cached in ~/.insightface/models/ from then on.
+    Used for detecting faces inside YOLO person crops. Larger det_size
+    catches small faces (20-40px) in CCTV footage.
+
+    Returns:
+        FaceAnalysis instance
     """
     global _face_app_cache
     if _face_app_cache is None:
         from src.face import load_face_model
-        cprint("Loading InsightFace model (first call may take a few seconds)...",
-               C.CYAN)
-        _face_app_cache = load_face_model()
+        from config.settings import FACE_DET_SIZE
+        cprint("Loading InsightFace (footage model, det_size="
+               f"{FACE_DET_SIZE[0]})...", C.CYAN)
+        _face_app_cache = load_face_model(det_size=FACE_DET_SIZE)
     return _face_app_cache
+
+
+def _get_face_app_for_references():
+    """
+    Return the REFERENCE face model (det_size=REFERENCE_DET_SIZE), loading
+    it on first use and caching it for the rest of the session.
+
+    Used only for embedding reference photos. Smaller det_size because
+    empirical testing shows SCRFD at 1024 occasionally misses clear faces
+    that 640 reliably catches — and dropping a valid reference photo
+    weakens the target embedding.
+
+    Returns:
+        FaceAnalysis instance
+    """
+    global _face_app_ref_cache
+    if _face_app_ref_cache is None:
+        from src.face import load_face_model
+        from config.settings import REFERENCE_DET_SIZE
+        cprint("Loading InsightFace (reference model, det_size="
+               f"{REFERENCE_DET_SIZE[0]})...", C.CYAN)
+        _face_app_ref_cache = load_face_model(det_size=REFERENCE_DET_SIZE)
+    return _face_app_ref_cache
+
+
+# =============================================================================
+# LM Studio lazy check
+# =============================================================================
+
+def _try_check_lm_studio():
+    """
+    Attempt the LM Studio preflight. Never calls sys.exit().
+
+    Returns:
+        bool: True if the preflight passed, False otherwise
+    """
+    try:
+        check_lm_studio()
+        return True
+    except SystemExit:
+        return False
+
+
+def _ensure_lm_studio():
+    """
+    Ensure LM Studio is available for the current session.
+
+    Caches the result. A failure is re-checked on the next mode that needs
+    Qwen, so the user can start the server and try again without restarting.
+
+    Returns:
+        bool: True if LM Studio is available
+    """
+    global _lm_studio_ok
+    if _lm_studio_ok is True:
+        return True
+    _lm_studio_ok = _try_check_lm_studio()
+    return _lm_studio_ok
 
 
 # =============================================================================
@@ -128,13 +242,22 @@ def _classify_male(result):
 
 def _classify_target(result):
     """
-    Target mode is FLAG-ONLY.
+    Target mode is FLAG-ONLY with two confidence tiers.
 
     Every branch returns is_delete=False. Even if the session delete
     toggle is ON, mode 4 will never delete a file.
+
+    Buckets:
+        target_found       -> "matched"       (face, high confidence)
+        target_found_hair  -> "matched_hair"  (hair only, medium confidence)
+        no_target          -> "no_match"
+        empty              -> "empty"
+        None               -> "failed"
     """
     if result == "target_found":
         return ("matched", False)
+    if result == "target_found_hair":
+        return ("matched_hair", False)
     if result == "no_target":
         return ("no_match", False)
     if result == "empty":
@@ -185,8 +308,11 @@ def _print_male_result(result, bucket, is_delete):
 
 def _print_target_result(result, bucket, is_delete):
     if result == "target_found":
-        cprint("  RESULT: TARGET MATCH FOUND -> FLAGGED (not deleted)",
+        cprint("  RESULT: FACE MATCH -> FLAGGED (high confidence)",
                C.BRIGHT_GREEN, bold=True)
+    elif result == "target_found_hair":
+        cprint("  RESULT: HAIR MATCH -> FLAGGED (verify by eye)",
+               C.BRIGHT_CYAN, bold=True)
     elif result == "no_target":
         cprint("  RESULT: No target match in this video.", C.CYAN)
     elif result == "empty":
@@ -199,7 +325,7 @@ def _print_target_result(result, bucket, is_delete):
 # Mode registry
 # =============================================================================
 # To add a new mode later, add one entry here. The two flags control
-# menu behaviour and the LM Studio check:
+# menu behaviour and which preconditions are checked before running:
 #   needs_qwen   : mode requires LM Studio (modes 1–3)
 #   needs_target : mode requires target reference photos (mode 4)
 
@@ -235,9 +361,9 @@ MODES = {
         "needs_target": False,
     },
     "4": {
-        "name": "Target face match",
-        "description": "Flag clips containing a specific person (face match). "
-                       "Flag only — never deletes.",
+        "name": "Target match (face + hair)",
+        "description": "Flag clips containing a specific person — by face "
+                       "(high conf) or hair (medium conf). Flag only.",
         "pipeline_fn": check_video_face_target,
         "classify_fn": _classify_target,
         "print_result": _print_target_result,
@@ -249,20 +375,26 @@ MODES = {
 
 
 # =============================================================================
-# Folder memory (small text file under logs/)
+# Folder memory (small text file under logs/last_folder/)
 # =============================================================================
 
+_LAST_FOLDER_DIR = LOGS_DIR / "last_folder"
+_LAST_FOLDER_FILE = _LAST_FOLDER_DIR / ".last_folder"
+
+
 def _load_last_folder():
+    """Return the last-used folder path, or "" if none remembered."""
     try:
-        return (LOGS_DIR / ".last_folder").read_text(encoding="utf-8").strip()
+        return _LAST_FOLDER_FILE.read_text(encoding="utf-8").strip()
     except Exception:
         return ""
 
 
 def _save_last_folder(path):
+    """Persist the last-used folder path. Best-effort; never raises."""
     try:
-        LOGS_DIR.mkdir(parents=True, exist_ok=True)
-        (LOGS_DIR / ".last_folder").write_text(path, encoding="utf-8")
+        _LAST_FOLDER_DIR.mkdir(parents=True, exist_ok=True)
+        _LAST_FOLDER_FILE.write_text(path, encoding="utf-8")
     except Exception:
         pass
 
@@ -280,21 +412,23 @@ def _show_menu():
     delete_str = "ON  (WILL DELETE)" if _delete_mode else "OFF (dry run)"
     cprint(f"  Delete mode : {delete_str}", delete_color, bold=True)
 
-    qwen_status = "available" if _lm_studio_ok else "NOT AVAILABLE"
-    qwen_color = C.MAGENTA if _lm_studio_ok else C.YELLOW
-    cprint(f"  Qwen model  : {LM_STUDIO_MODEL} ({qwen_status})", qwen_color)
+    if _lm_studio_ok is True:
+        cprint(f"  Qwen model  : {LM_STUDIO_MODEL} (available)", C.MAGENTA)
+    elif _lm_studio_ok is False:
+        cprint(f"  Qwen model  : {LM_STUDIO_MODEL} (unavailable)", C.YELLOW)
+    else:
+        cprint(f"  Qwen model  : {LM_STUDIO_MODEL}", C.DIM)
 
-    cprint(f"  YOLO model  : {MODEL_PATH.name if MODEL_PATH else 'NOT FOUND'}",
-           C.BLUE)
+    yolo_status = "loaded" if _yolo_model_cache is not None else "not loaded"
+    cprint(f"  YOLO model  : "
+           f"{MODEL_PATH.name if MODEL_PATH else 'NOT FOUND'} "
+           f"({yolo_status})", C.BLUE)
     print()
 
     cprint("  Modes:", C.BRIGHT_WHITE, bold=True)
     for key, mode in MODES.items():
         cfg = mode["frame_config"]
-        unavailable = mode["needs_qwen"] and not _lm_studio_ok
-        name_color = C.YELLOW if unavailable else C.WHITE
-        warn = "  (requires LM Studio)" if unavailable else ""
-        cprint(f"  [{key}] {mode['name']}{warn}", name_color)
+        cprint(f"  [{key}] {mode['name']}", C.WHITE)
         cprint(f"        {mode['description']}", C.DIM)
         cprint(f"        {cfg['width']}px, every {cfg['interval_seconds']}s, "
                f"{cfg['min_frames']}-{cfg['max_frames']} frames", C.DIM)
@@ -310,13 +444,14 @@ def _show_menu():
         return "q"
 
 
-def _prompt_folder(initial_default=""):
+def _prompt_folder():
     """
     Ask for a folder, offering the last-used one as a default.
 
-    Returns the chosen path (str), or None if the user wants to go back.
+    Returns:
+        str: the chosen path, or None if the user wants to go back.
     """
-    default = initial_default or _load_last_folder()
+    default = _load_last_folder()
 
     while True:
         prompt_text = "  Folder path"
@@ -350,12 +485,11 @@ def _prompt_target_photos():
     """
     Prompt for target reference photos (mode 4 only).
 
-    Accepts:
-      - A folder path (all images inside are used)
-      - A single image file path
-      - Multiple image paths separated by ';'
+    Accepts a folder path, a single image file, or multiple image paths
+    separated by ';'.
 
-    Returns list of Path objects, or None if the user cancels.
+    Returns:
+        list[Path] of image files, or None if the user cancels.
     """
     print()
     section_header("TARGET REFERENCE PHOTOS")
@@ -398,12 +532,19 @@ def _build_target_context(photo_paths):
     Load target photos, build the averaged target embedding, and return
     the context dict passed as **kwargs to check_video_face_target().
 
-    Returns the context dict on success, or None if the embedding could
-    not be built (e.g. no usable face in any reference photo).
+    Also builds a hair signature (if HAIR_LOG_ENABLED) and initializes an
+    empty hair_log list for the pipeline to populate.
+
+    Args:
+        photo_paths : list of Path to reference photos
+
+    Returns:
+        dict on success, or None if the embedding could not be built.
     """
     from src.face import load_target_embedding
 
-    face_app = _get_face_app()
+    reference_app = _get_face_app_for_references()
+    footage_app = _get_face_app()
 
     print()
     section_header("BUILDING TARGET EMBEDDING")
@@ -411,7 +552,7 @@ def _build_target_context(photo_paths):
 
     try:
         target_emb, diag = load_target_embedding(
-            photo_paths, face_app, verbose=True
+            photo_paths, reference_app, verbose=True
         )
     except ValueError as e:
         cprint(f"ERROR: {e}", C.BRIGHT_RED)
@@ -450,16 +591,44 @@ def _build_target_context(photo_paths):
     matches_dir.mkdir(parents=True, exist_ok=True)
     cprint(f"\nMatch crops will be saved to: {matches_dir}", C.CYAN)
 
+    # Hair signature (logging + secondary flag).
+    hair_signature = None
+    hair_log = None
+    if HAIR_LOG_ENABLED:
+        print()
+        cprint("Building hair color signature...", C.WHITE)
+        hair_signature = build_hair_signature(photo_paths, verbose=True)
+        if hair_signature is not None:
+            cprint(f"Hair signature: hue center "
+                   f"{hair_signature['hue_center']:.1f} "
+                   f"(from {hair_signature['samples']} photo(s))", C.CYAN)
+            hair_log = []
+            cprint("Hair stats will be written to hair_stats.csv after "
+                   "the batch.", C.DIM)
+        else:
+            cprint("Hair logging disabled for this run.", C.YELLOW)
+
     return {
         "target_embedding": target_emb,
-        "face_app": face_app,
+        "face_app": footage_app,
         "threshold": FACE_MATCH_THRESHOLD,
         "matches_dir": matches_dir,
+        "hair_signature": hair_signature,
+        "hair_log": hair_log,
     }
 
 
 def _confirm_run(mode, folder):
-    """Show a confirmation screen. Returns True if the user confirms."""
+    """
+    Show a confirmation screen. Returns True if the user confirms.
+
+    Args:
+        mode   : mode dict from MODES
+        folder : footage folder path (str)
+
+    Returns:
+        bool
+    """
     videos = find_videos(Path(folder))
 
     print()
@@ -497,6 +666,76 @@ def _confirm_run(mode, folder):
     return ans in ("", "y", "yes")
 
 
+def _write_hair_csv(hair_log, matches_dir):
+    """
+    Write the hair stats CSV and print the top-N candidates.
+
+    The CSV has one row per person crop analyzed in Mode 4. Rows are
+    sorted by hair_frac descending so the most hair-similar crops are at
+    the top.
+
+    Columns:
+        video      — source video filename
+        frame      — frame index within the video
+        person     — person index within that frame (1-based)
+        face_px    — short-edge size of the detected face (0 if none)
+        face_score — ArcFace cosine similarity to the target
+                     (empty if no face was detected)
+        hair_hue   — dominant hue of this person's head region
+                     (empty if no colored hair pixels)
+        hair_frac  — fraction of head pixels matching the target's hue
+        matched    — True if this crop triggered a face match for this video
+
+    Args:
+        hair_log    : list of dicts from the pipeline
+        matches_dir : the run's match crops directory; CSV is written here
+    """
+    if not hair_log:
+        return
+
+    matches_dir = Path(matches_dir)
+    csv_path = matches_dir / "hair_stats.csv"
+
+    sorted_log = sorted(
+        hair_log,
+        key=lambda r: (-r["hair_frac"], r["video"], r["frame"]),
+    )
+
+    columns = ["video", "frame", "person", "face_px", "face_score",
+               "hair_hue", "hair_frac", "matched"]
+
+    try:
+        with open(csv_path, "w", encoding="utf-8", newline="") as f:
+            f.write(",".join(columns) + "\n")
+            for row in sorted_log:
+                f.write(",".join(str(row[c]) for c in columns) + "\n")
+        cprint(f"\n[+] Hair stats written to: {csv_path}", C.BRIGHT_CYAN)
+    except Exception as e:
+        cprint(f"  WARN: could not write hair_stats.csv: {e}", C.YELLOW)
+        return
+
+    if HAIR_LOG_TOP_N > 0:
+        candidates = [r for r in sorted_log if not r["matched"]]
+        top = candidates[:HAIR_LOG_TOP_N]
+        if top:
+            print()
+            cprint(f"Top {len(top)} hair-similar candidates "
+                   f"(NOT face-matched):", C.BRIGHT_WHITE, bold=True)
+            cprint(f"  {'video':<14} {'frame':>5}  {'face_px':>7}  "
+                   f"{'hair_hue':>8}  {'hair_frac':>9}", C.DIM)
+            for r in top:
+                hue_str = (f"{r['hair_hue']:.1f}"
+                           if r["hair_hue"] != "" else "—")
+                face_str = (f"{r['face_score']:.3f}"
+                            if r["face_score"] != "" else "—")
+                cprint(f"  {r['video']:<14} {r['frame']:>5}  "
+                       f"{r['face_px']:>3}px/{face_str:<5}  "
+                       f"{hue_str:>8}  {r['hair_frac']:>9.3f}",
+                       C.CYAN)
+            cprint("  Sort the CSV by hair_frac in Excel for the full list.",
+                   C.DIM)
+
+
 # =============================================================================
 # Batch runner
 # =============================================================================
@@ -506,7 +745,14 @@ def _run_batch(folder, yolo_model, mode, context=None):
     Shared batch loop used by every mode.
 
     `context` carries the extra kwargs mode 4 needs (target_embedding,
-    face_app, threshold, matches_dir). Modes 1-3 pass None.
+    face_app, threshold, matches_dir, hair_signature, hair_log). Modes
+    1-3 pass None.
+
+    Args:
+        folder     : footage folder path
+        yolo_model : loaded YOLO model
+        mode       : mode dict from MODES
+        context    : dict of kwargs for the pipeline function
     """
     context = context or {}
 
@@ -600,11 +846,16 @@ def _run_batch(folder, yolo_model, mode, context=None):
         }
 
     if mode["needs_target"]:
-        summary["face"] = {
+        summary["face_and_hair"] = {
             "faces_detected": stats.faces_detected,
-            "matches_found": stats.matches_found,
+            "face_matches_found": stats.matches_found,
+            "hair_matches_found": stats.hair_matches_found,
             "matches_dir": str(context.get("matches_dir", "")),
         }
+
+    # Write hair stats CSV (Mode 4 only, if hair logging is active).
+    if mode["needs_target"]:
+        _write_hair_csv(context.get("hair_log"), context.get("matches_dir"))
 
     write_json_summary(summary)
 
@@ -621,7 +872,9 @@ def _print_summary(buckets, total, elapsed):
         if name == "kept":
             color, label = C.BRIGHT_GREEN, "Kept"
         elif name == "matched":
-            color, label = C.BRIGHT_GREEN, "Target matched (flagged)"
+            color, label = C.BRIGHT_GREEN, "Face matched (high confidence)"
+        elif name == "matched_hair":
+            color, label = C.BRIGHT_CYAN, "Hair matched (verify)"
         elif name == "no_match":
             color, label = C.CYAN, "No target match"
         elif name == "empty":
@@ -640,7 +893,14 @@ def _print_summary(buckets, total, elapsed):
         if not items:
             continue
         header = name.replace("_", " ").upper()
-        cprint(f"\n{header}:", C.WHITE, bold=True)
+        if name == "matched":
+            cprint(f"\nFACE MATCHED (high confidence):", C.BRIGHT_GREEN,
+                   bold=True)
+        elif name == "matched_hair":
+            cprint(f"\nHAIR MATCHED (verify by eye):", C.BRIGHT_CYAN,
+                   bold=True)
+        else:
+            cprint(f"\n{header}:", C.WHITE, bold=True)
         for fn in items:
             cprint(f"  - {fn}", C.DIM)
 
@@ -652,22 +912,7 @@ def _print_summary(buckets, total, elapsed):
 # Main
 # =============================================================================
 
-def _try_check_lm_studio():
-    """
-    Attempt the LM Studio preflight. Return True if it passed, False
-    otherwise. Unlike check_lm_studio(), this never calls sys.exit() —
-    the caller decides whether the failure is fatal.
-
-    For mode 4, LM Studio is not needed, so a failure here is not fatal.
-    """
-    try:
-        check_lm_studio()
-        return True
-    except SystemExit:
-        return False
-
-
-def main(initial_folder=None):
+def main():
     global _delete_mode, _lm_studio_ok
 
     log_path = init_logging()
@@ -683,18 +928,9 @@ def main(initial_folder=None):
         close_logging()
         sys.exit(1)
 
-    cprint("Checking LM Studio (required for modes 1-3, optional for mode 4)...",
-           C.CYAN)
-    _lm_studio_ok = _try_check_lm_studio()
-    if not _lm_studio_ok:
-        cprint("WARN: LM Studio unavailable. Modes 1-3 will be disabled; "
-               "mode 4 will still work.", C.YELLOW)
-
-    cprint(f"[+] Loading YOLO model from: {MODEL_PATH}", C.GREEN)
-    from ultralytics import YOLO
-    yolo_model = YOLO(str(MODEL_PATH))
-
-    pending_folder = initial_folder
+    # Nothing heavy is loaded at startup. YOLO loads on the first mode
+    # selection; LM Studio is checked only for modes that need Qwen;
+    # InsightFace loads only in Mode 4. The menu appears instantly.
 
     try:
         while True:
@@ -713,12 +949,25 @@ def main(initial_folder=None):
 
             mode = MODES[choice]
 
-            if mode["needs_qwen"] and not _lm_studio_ok:
-                cprint("  ERROR: This mode requires LM Studio. Start the "
-                       "server and restart.", C.BRIGHT_RED)
+            # Step 1 — LM Studio check (only if the mode needs it).
+            # Fail-fast here means we don't load YOLO for a mode that
+            # cannot run anyway.
+            if mode["needs_qwen"] and not _ensure_lm_studio():
+                cprint("", C.RESET)
+                cprint("  ERROR: This mode requires LM Studio, which is "
+                       "not reachable.", C.BRIGHT_RED, bold=True)
+                cprint("  Start the server in LM Studio's Local Server tab "
+                       "and try again.", C.YELLOW)
+                cprint("", C.RESET)
                 continue
 
-            # Mode 4 needs target context before we know the folder.
+            # Step 2 — Load YOLO (lazy, cached). Every mode needs it.
+            yolo_model = _get_yolo_model()
+            if yolo_model is None:
+                cprint("  ERROR: YOLO model is not available.", C.BRIGHT_RED)
+                continue
+
+            # Step 3 — Mode 4 needs target photos before the folder.
             context = None
             if mode["needs_target"]:
                 photos = _prompt_target_photos()
@@ -728,8 +977,8 @@ def main(initial_folder=None):
                 if context is None:
                     continue
 
-            folder = _prompt_folder(pending_folder)
-            pending_folder = ""   # only pre-fill on first iteration
+            # Step 4 — Folder prompt.
+            folder = _prompt_folder()
             if folder is None:
                 continue
 
@@ -745,4 +994,4 @@ def main(initial_folder=None):
 
 
 if __name__ == "__main__":
-    main(sys.argv[1] if len(sys.argv) > 1 else None)
+    main()
