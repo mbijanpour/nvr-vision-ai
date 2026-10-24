@@ -7,6 +7,8 @@ Run:
 
 Modes:
   1. Person detection    — keep videos containing any human
+                           (optionally saves a crop of each confirmed human
+                            to logs/person_matches/run_YYYYMMDD_HHMMSS/)
   2. Female detection    — keep videos containing a female
   3. Male detection      — keep videos containing a male
   4. Target match        — flag videos containing a specific person
@@ -23,12 +25,10 @@ Expensive resources are loaded lazily, on first use:
   - InsightFace models : loaded only in Mode 4, one for reference photos
                           and one for footage crops (different det_sizes).
 
-Mode 4 output has TWO confidence tiers:
-  - "matched"       — face match (high confidence, review first)
-  - "matched_hair"  — hair match only (medium confidence, verify by eye)
-Both tiers save crops to the run's matches folder. Face crops are prefixed
-with "FACE"; hair crops are prefixed with "HAIR". A hair_stats.csv file is
-also written for manual sorting.
+Mode 1 saves human crops to logs/person_matches/run_*/; mode 4 saves
+face/hair crops to logs/matches/run_*/. Both use per-run timestamped
+directories. Only mode 4 writes a hair_stats.csv, and only mode 4 has
+two flagging confidence tiers (matched / matched_hair).
 
 The folder path is always prompted after the mode (and target photos, for
 mode 4) is selected. No path is accepted at the command line.
@@ -324,21 +324,26 @@ def _print_target_result(result, bucket, is_delete):
 # =============================================================================
 # Mode registry
 # =============================================================================
-# To add a new mode later, add one entry here. The two flags control
+# To add a new mode later, add one entry here. The flags control
 # menu behaviour and which preconditions are checked before running:
-#   needs_qwen   : mode requires LM Studio (modes 1–3)
-#   needs_target : mode requires target reference photos (mode 4)
+#   needs_qwen     : mode requires LM Studio (modes 1-3)
+#   needs_target   : mode requires target reference photos (mode 4)
+#   needs_crop_dir : mode saves crops to logs/<crop_dir_slug>/run_*/ (mode 1)
+#   crop_dir_slug  : subdirectory name under logs/ (used with needs_crop_dir)
 
 MODES = {
     "1": {
         "name": "Person detection",
-        "description": "Keep clips containing any human. Delete empty clips.",
+        "description": "Keep clips containing any human. Delete empty clips. "
+                       "Saves a crop of each confirmed human.",
         "pipeline_fn": check_video_person,
         "classify_fn": _classify_person,
         "print_result": _print_person_result,
         "frame_config": FRAME_CONFIG_PERSON,
         "needs_qwen": True,
         "needs_target": False,
+        "needs_crop_dir": True,        # CHANGE 1
+        "crop_dir_slug": "person_matches",  # CHANGE 1
     },
     "2": {
         "name": "Female detection",
@@ -525,6 +530,35 @@ def _prompt_target_photos():
         return None
 
     return paths
+
+
+# =============================================================================
+# Context builders (one per mode family)
+# =============================================================================
+
+def _build_crop_context(mode):
+    """
+    Build a context dict for modes that save crops but don't need target
+    reference photos (currently only mode 1).
+
+    Creates a per-run directory under logs/<crop_dir_slug>/run_YYYYMMDD_HHMMSS/
+    and returns {"matches_dir": <path>} so the pipeline function can save
+    crops into it. Mirrors the per-run directory scheme mode 4 uses under
+    logs/matches/.
+
+    Args:
+        mode : mode dict from MODES (must have "crop_dir_slug")
+
+    Returns:
+        dict: context to splat as **kwargs into the pipeline function
+    """
+    # CHANGE 2 — new helper function
+    ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+    slug = mode.get("crop_dir_slug", "crops")
+    matches_dir = LOGS_DIR / slug / f"run_{ts}"
+    matches_dir.mkdir(parents=True, exist_ok=True)
+    cprint(f"\nHuman crops will be saved to: {matches_dir}", C.CYAN)
+    return {"matches_dir": matches_dir}
 
 
 def _build_target_context(photo_paths):
@@ -744,9 +778,11 @@ def _run_batch(folder, yolo_model, mode, context=None):
     """
     Shared batch loop used by every mode.
 
-    `context` carries the extra kwargs mode 4 needs (target_embedding,
-    face_app, threshold, matches_dir, hair_signature, hair_log). Modes
-    1-3 pass None.
+    `context` carries the extra kwargs the pipeline function needs:
+      - Modes 1: {"matches_dir": <path>} (for saving person crops)
+      - Modes 4: {"target_embedding", "face_app", "threshold",
+                  "matches_dir", "hair_signature", "hair_log"}
+      - Modes 2, 3: None / empty dict
 
     Args:
         folder     : footage folder path
@@ -850,6 +886,10 @@ def _run_batch(folder, yolo_model, mode, context=None):
             "faces_detected": stats.faces_detected,
             "face_matches_found": stats.matches_found,
             "hair_matches_found": stats.hair_matches_found,
+            "matches_dir": str(context.get("matches_dir", "")),
+        }
+    elif mode.get("needs_crop_dir"):     # CHANGE 3 — record crop dir in JSON
+        summary["crops"] = {
             "matches_dir": str(context.get("matches_dir", "")),
         }
 
@@ -967,7 +1007,8 @@ def main():
                 cprint("  ERROR: YOLO model is not available.", C.BRIGHT_RED)
                 continue
 
-            # Step 3 — Mode 4 needs target photos before the folder.
+            # Step 3 — Build mode-specific context.
+            # Mode 4 needs target photos; mode 1 needs only a crop directory.
             context = None
             if mode["needs_target"]:
                 photos = _prompt_target_photos()
@@ -976,6 +1017,8 @@ def main():
                 context = _build_target_context(photos)
                 if context is None:
                     continue
+            elif mode.get("needs_crop_dir"):   # CHANGE 4 — wire crop dir
+                context = _build_crop_context(mode)
 
             # Step 4 — Folder prompt.
             folder = _prompt_folder()

@@ -298,9 +298,9 @@ HAIR_LOG_TOP_N = 10
 # band for a single crop to count as a hair match. 0.95 = "at least 95%
 # of qualifying head pixels match the target hue" — very strict, so most
 # warm-toned surfaces (walls, clothing) don't cross the line.
-HAIR_MATCH_THRESHOLD = 0.95
+HAIR_MATCH_THRESHOLD = 1.01
 
 # Temporal voting: require this many distinct frames with a hair match
 # before the entire video is placed in the "hair matched" bucket.
 # Suppresses single-frame noise (a blurry frame, a coincidental background).
-HAIR_MATCH_MIN_FRAMES = 3
+HAIR_MATCH_MIN_FRAMES = 2

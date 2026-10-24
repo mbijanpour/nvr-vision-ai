@@ -5,6 +5,8 @@ Two-stage pipeline per video + folder discovery.
 
 Four modes:
   - check_video_person()      : returns True / False / None
+                                (optionally saves a person crop per confirmed
+                                 video — see matches_dir arg)
   - check_video_gender()      : returns "female" / "male" / "empty" / None
   - check_video_male()        : returns "male" / "female" / "empty" / None
   - check_video_face_target() : returns one of:
@@ -18,6 +20,13 @@ Each mode uses its own frame-sampling config from config/settings.py:
   - Person mode : FRAME_CONFIG_PERSON  (512px, 7s interval)
   - Gender modes: FRAME_CONFIG_GENDER  (768px, 4s interval)
   - Target mode : FRAME_CONFIG_FACE    (1920px, 4s interval)
+
+Mode 1 optionally saves a snippet of the confirmed human to a per-run
+directory under logs/person_matches/run_YYYYMMDD_HHMMSS/. This mirrors
+the crop-saving behavior of mode 4 (which saves face and hair crops to
+logs/matches/run_*). The crop is the highest-confidence person from the
+frame where Qwen confirmed a human. Mode 1 still short-circuits on the
+first confirmed person, so at most one crop per video.
 
 Mode 4 does not use Qwen. It uses YOLO for person detection and
 InsightFace for face recognition. LM Studio is not required.
@@ -83,20 +92,92 @@ def _compute_frame_plan(duration, frame_cfg):
     return (num_frames, duration / num_frames)
 
 
+def _crop_person(frame_bgr, box, pad_top_pct=0.05):
+    """
+    Crop a YOLO person bounding box from a frame.
+
+    Adds a small top pad because heads are often near or at the top
+    edge of the YOLO box, which improves downstream face detection and
+    gives mode 1 crops a bit of headroom for visual clarity.
+
+    Args:
+        frame_bgr    : BGR frame as a numpy array
+        box          : YOLO bounding box as [x1, y1, x2, y2]
+        pad_top_pct  : fraction of box height to pad the top
+
+    Returns:
+        numpy.ndarray (BGR crop), or None if the box is degenerate.
+    """
+    h, w = frame_bgr.shape[:2]
+    x1, y1, x2, y2 = box.astype(int)
+    pad = int((y2 - y1) * pad_top_pct)
+    x1 = max(0, x1)
+    y1 = max(0, y1 - pad)
+    x2 = min(w, x2)
+    y2 = min(h, y2)
+    if x2 <= x1 or y2 <= y1:
+        return None
+    return frame_bgr[y1:y2, x1:x2]
+
+
+def _save_person_crop(pil_image, box, matches_dir, video_stem, frame_idx, conf):
+    """
+    Save the highest-confidence person crop from a frame as a JPEG.
+
+    Used by mode 1 (person detection) to log the human that Qwen
+    confirmed. The filename encodes the video, frame index, and YOLO
+    confidence, mirroring the naming pattern mode 4 uses for its face
+    and hair crops.
+
+    Best-effort: any error is logged as a warning and does not abort
+    the pipeline.
+
+    Args:
+        pil_image   : full frame as PIL Image (RGB)
+        box         : [x1, y1, x2, y2] bounding box (numpy array)
+        matches_dir : directory to save the crop into
+        video_stem  : video filename without extension
+        frame_idx   : 1-based frame index within the video
+        conf        : YOLO confidence for this person detection
+    """
+    if matches_dir is None or box is None:
+        return
+    try:
+        frame_bgr = np.array(pil_image)[:, :, ::-1]
+        crop = _crop_person(frame_bgr, box)
+        if crop is None:
+            return
+        matches_dir = Path(matches_dir)
+        matches_dir.mkdir(parents=True, exist_ok=True)
+        fname = f"{video_stem}__f{frame_idx}__person__conf{conf:.2f}.jpg"
+        rgb = crop[:, :, ::-1]
+        Image.fromarray(rgb).save(str(matches_dir / fname), quality=90)
+        cprint(f"      Saved human crop: {fname}", C.DIM)
+    except Exception as e:
+        cprint(f"      WARN: could not save human crop: {e}", C.YELLOW)
+
+
 # =============================================================================
 # Mode 1 — Person detection
 # =============================================================================
 
-def check_video_person(video_path, yolo_model):
+def check_video_person(video_path, yolo_model, matches_dir=None):
     """
     Person mode: does this video contain any human?
 
     Short-circuits on the first Qwen "Yes". Uses FRAME_CONFIG_PERSON
     (512px, 7s interval) — person detection does not need high resolution.
 
+    When Qwen confirms a person and matches_dir is provided, saves a
+    crop of the highest-confidence person from that frame. The crop is
+    saved at the frame's sampling resolution (512px wide), so it is a
+    "snippet" — enough to see who is in the footage, not full-resolution.
+
     Args:
-        video_path : path to the video file
-        yolo_model : loaded YOLO model (used only to gate Qwen calls)
+        video_path  : path to the video file
+        yolo_model  : loaded YOLO model (used only to gate Qwen calls)
+        matches_dir : optional directory to save the human crop into.
+                      If None, no crop is saved (mode behaves as before).
 
     Returns:
         True   — at least one frame confirmed a person
@@ -128,7 +209,9 @@ def check_video_person(video_path, yolo_model):
             cprint(f"    {tag}: decode error: {e}", C.RED)
             continue
 
-        person_found, conf, yolo_elapsed = yolo_detect_person(pil_image, yolo_model)
+        person_found, conf, yolo_elapsed, best_box = yolo_detect_person(
+            pil_image, yolo_model
+        )
 
         if not person_found:
             cprint(f"    {tag}: YOLO -> no person "
@@ -148,6 +231,13 @@ def check_video_person(video_path, yolo_model):
         if result:
             cprint(f"    {tag}: Qwen -> YES ({qwen_elapsed:.2f}s)",
                    C.BRIGHT_GREEN, bold=True)
+
+            if matches_dir is not None and best_box is not None:
+                _save_person_crop(
+                    pil_image, best_box, matches_dir,
+                    Path(video_path).stem, frame_idx, conf,
+                )
+
             return True
 
         cprint(f"    {tag}: Qwen -> NO ({qwen_elapsed:.2f}s)", C.BRIGHT_RED)
@@ -212,7 +302,11 @@ def _check_video_gender_impl(video_path, yolo_model, target, opposite, classify_
             cprint(f"    {tag}: decode error: {e}", C.RED)
             continue
 
-        person_found, conf, yolo_elapsed = yolo_detect_person(pil_image, yolo_model)
+        # Fourth return value (best_box) is unused here — gender modes
+        # don't save crops.
+        person_found, conf, yolo_elapsed, _ = yolo_detect_person(
+            pil_image, yolo_model
+        )
 
         if not person_found:
             cprint(f"    {tag}: YOLO -> no person "
@@ -289,33 +383,6 @@ def check_video_male(video_path, yolo_model):
 # =============================================================================
 # Mode 4 — Target match (face OR hair, flag-only, never deletes)
 # =============================================================================
-
-def _crop_person(frame_bgr, box, pad_top_pct=0.05):
-    """
-    Crop a YOLO person bounding box from a full-resolution BGR frame.
-
-    Adds a small top pad because heads are often near or at the top
-    edge of the YOLO box, and SCRFD benefits from a little headroom.
-
-    Args:
-        frame_bgr    : full-resolution BGR frame
-        box          : YOLO bounding box as [x1, y1, x2, y2]
-        pad_top_pct  : fraction of box height to pad the top
-
-    Returns:
-        numpy.ndarray (BGR crop), or None if the box is degenerate.
-    """
-    h, w = frame_bgr.shape[:2]
-    x1, y1, x2, y2 = box.astype(int)
-    pad = int((y2 - y1) * pad_top_pct)
-    x1 = max(0, x1)
-    y1 = max(0, y1 - pad)
-    x2 = min(w, x2)
-    y2 = min(h, y2)
-    if x2 <= x1 or y2 <= y1:
-        return None
-    return frame_bgr[y1:y2, x1:x2]
-
 
 def _save_match_crop(crop_bgr, matches_dir, filename, label):
     """
