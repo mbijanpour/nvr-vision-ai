@@ -1,11 +1,17 @@
 """
 ================================================================================
-Hair color logging (Mode 4, non-decisional).
+Hair color logging primitives (Mode 4).
 ================================================================================
 
 Records the hair color of each person crop so the user can sort a CSV by
-similarity-to-target and manually review likely misses. The pipeline does
-not use these scores to flag anything — every decision remains face-based.
+similarity-to-target and manually review likely misses.
+
+This module provides only the scoring primitives. Flagging behaviour is
+defined in src/pipeline.py — specifically, check_video_face_target computes
+a per-crop hair_frac and uses it for BOTH the CSV log and a video-level
+"hair matched" tier. That tier is currently DISABLED via
+HAIR_MATCH_THRESHOLD > 1.0 in config/settings.py. The CSV log continues
+to work regardless.
 
 Two functions:
 
@@ -20,10 +26,9 @@ Two functions:
       hue. Returns a dict with fraction/hue/qualifying_pixels. No
       threshold is applied — the caller decides what to do with it.
 
-No thresholds, no flagging, no new failure modes. If something goes
-wrong (no reference photos yield usable hair pixels, or a person crop
-has no colored hair region), the score is 0.0 and the pipeline keeps
-running exactly as it does today.
+If something goes wrong (no reference photos yield usable hair pixels,
+or a person crop has no colored hair region), the score is 0.0 and the
+pipeline keeps running exactly as it does today.
 ================================================================================
 """
 

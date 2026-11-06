@@ -120,4 +120,13 @@ def stream_frames(video_path, num_frames, interval, width):
             proc.stdout.close()
         except Exception:
             pass
-        proc.wait()
+        # Bound the wait so a hung ffmpeg can't wedge the whole batch.
+        # 5s is far longer than a healthy ffmpeg needs after stdout closes.
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            try:
+                proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                pass

@@ -88,12 +88,14 @@ def _post_to_qwen(jpeg_bytes, prompt, max_tokens):
     }
 
     t0 = time.perf_counter()
+    counted = False
     try:
         r = requests.post(LM_STUDIO_URL, json=payload, timeout=120)
         r.raise_for_status()
         elapsed = time.perf_counter() - t0
         stats.qwen_frames += 1
         stats.qwen_time += elapsed
+        counted = True
 
         data = r.json()
         answer = data["choices"][0]["message"]["content"].strip()
@@ -114,6 +116,11 @@ def _post_to_qwen(jpeg_bytes, prompt, max_tokens):
         return (answer, elapsed)
     except Exception as e:
         elapsed = time.perf_counter() - t0
+        # If the request never reached the "counted" line above (network
+        # failure, timeout, HTTP error), still account for the wall time
+        # so the analytics summary doesn't under-report Qwen cost.
+        if not counted:
+            stats.qwen_time += elapsed
         cprint(f"    Qwen API error ({elapsed:.2f}s): {e}", C.RED)
         return (None, elapsed)
 
@@ -130,7 +137,17 @@ def qwen_confirm_person(jpeg_bytes):
     )
     if answer is None:
         return (None, elapsed)
-    return ("yes" in answer.lower(), elapsed)
+    # Exact-leading-token match ("yes" / "no"), robust to trailing
+    # punctuation like "Yes." or "Yes!". Substring matching ("yes" in
+    # answer) would misread hypothetical longer answers such as
+    # "No -- yes I'm certain" as a positive, though VLM_MAX_TOKENS_PERSON=1
+    # currently prevents that case.
+    cleaned = answer.strip().strip(".!,").strip().lower()
+    if not cleaned:
+        # Empty/whitespace response is ambiguous — treat as failure so
+        # the caller keeps the file (fail-safe).
+        return (None, elapsed)
+    return (cleaned.startswith("yes"), elapsed)
 
 
 def _parse_gender_answer(answer):

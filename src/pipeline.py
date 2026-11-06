@@ -3,10 +3,13 @@
 Two-stage pipeline per video + folder discovery.
 ================================================================================
 
-Four modes:
+Five modes:
   - check_video_person()      : returns True / False / None
-                                (optionally saves a person crop per confirmed
-                                 video — see matches_dir arg)
+                                (YOLO + Qwen confirmation; optionally saves
+                                 a person crop per confirmed video)
+  - check_video_person_yolo() : returns True / False / None
+                                (YOLO only; no LM Studio; optionally saves
+                                 a person crop per detected video)
   - check_video_gender()      : returns "female" / "male" / "empty" / None
   - check_video_male()        : returns "male" / "female" / "empty" / None
   - check_video_face_target() : returns one of:
@@ -17,16 +20,17 @@ Four modes:
         None                — analysis error (caller keeps the file)
 
 Each mode uses its own frame-sampling config from config/settings.py:
-  - Person mode : FRAME_CONFIG_PERSON  (512px, 7s interval)
+  - Person modes: FRAME_CONFIG_PERSON  (1024px, 3s interval)
   - Gender modes: FRAME_CONFIG_GENDER  (768px, 4s interval)
   - Target mode : FRAME_CONFIG_FACE    (1920px, 4s interval)
 
-Mode 1 optionally saves a snippet of the confirmed human to a per-run
-directory under logs/person_matches/run_YYYYMMDD_HHMMSS/. This mirrors
-the crop-saving behavior of mode 4 (which saves face and hair crops to
-logs/matches/run_*). The crop is the highest-confidence person from the
-frame where Qwen confirmed a human. Mode 1 still short-circuits on the
-first confirmed person, so at most one crop per video.
+Mode 1 (YOLO + Qwen) optionally saves a snippet of the confirmed human
+to a per-run directory under logs/person_matches/run_YYYYMMDD_HHMMSS/.
+
+Mode 5 (YOLO only) optionally saves a snippet of the detected human to
+logs/yolo_person_matches/run_YYYYMMDD_HHMMSS/. Same crop format and
+naming as mode 1, different directory — so you can compare the two
+side by side to see where YOLO alone disagrees with YOLO + Qwen.
 
 Mode 4 does not use Qwen. It uses YOLO for person detection and
 InsightFace for face recognition. LM Studio is not required.
@@ -37,6 +41,9 @@ Mode 4 has two-tier output:
   - Hair match does NOT short-circuit — a hair signal alone is weaker, so
     we count how many frames have a hair match and only flag the whole
     video at the end if the count reaches HAIR_MATCH_MIN_FRAMES.
+    NOTE: the hair tier is currently disabled via HAIR_MATCH_THRESHOLD > 1.0
+    in config/settings.py. The code path exists but is unreachable. CSV
+    logging (hair_stats.csv) continues to work independently.
 ================================================================================
 """
 
@@ -98,7 +105,7 @@ def _crop_person(frame_bgr, box, pad_top_pct=0.05):
 
     Adds a small top pad because heads are often near or at the top
     edge of the YOLO box, which improves downstream face detection and
-    gives mode 1 crops a bit of headroom for visual clarity.
+    gives mode 1/5 crops a bit of headroom for visual clarity.
 
     Args:
         frame_bgr    : BGR frame as a numpy array
@@ -124,10 +131,10 @@ def _save_person_crop(pil_image, box, matches_dir, video_stem, frame_idx, conf):
     """
     Save the highest-confidence person crop from a frame as a JPEG.
 
-    Used by mode 1 (person detection) to log the human that Qwen
-    confirmed. The filename encodes the video, frame index, and YOLO
-    confidence, mirroring the naming pattern mode 4 uses for its face
-    and hair crops.
+    Used by modes 1 and 5 to log the human found by YOLO (and, in mode 1,
+    confirmed by Qwen). The filename encodes the video, frame index, and
+    YOLO confidence, mirroring the naming pattern mode 4 uses for its
+    face and hair crops.
 
     Best-effort: any error is logged as a warning and does not abort
     the pipeline.
@@ -158,19 +165,22 @@ def _save_person_crop(pil_image, box, matches_dir, video_stem, frame_idx, conf):
 
 
 # =============================================================================
-# Mode 1 — Person detection
+# Mode 1 — Person detection (YOLO + Qwen)
 # =============================================================================
 
 def check_video_person(video_path, yolo_model, matches_dir=None):
     """
     Person mode: does this video contain any human?
 
+    Two-stage: YOLO pre-filters frames, Qwen confirms on the first frame
+    YOLO flags as containing a person.
+
     Short-circuits on the first Qwen "Yes". Uses FRAME_CONFIG_PERSON
-    (512px, 7s interval) — person detection does not need high resolution.
+    (1024px, 3s interval) — tuned so distant people are reliably detected.
 
     When Qwen confirms a person and matches_dir is provided, saves a
     crop of the highest-confidence person from that frame. The crop is
-    saved at the frame's sampling resolution (512px wide), so it is a
+    saved at the frame's sampling resolution (1024px wide), so it is a
     "snippet" — enough to see who is in the footage, not full-resolution.
 
     Args:
@@ -241,6 +251,87 @@ def check_video_person(video_path, yolo_model, matches_dir=None):
             return True
 
         cprint(f"    {tag}: Qwen -> NO ({qwen_elapsed:.2f}s)", C.BRIGHT_RED)
+
+    if frame_count == 0:
+        cprint("    No frames could be streamed.", C.YELLOW)
+        return None
+    return False
+
+
+# =============================================================================
+# Mode 5 — Person detection (YOLO only)
+# =============================================================================
+
+def check_video_person_yolo(video_path, yolo_model, matches_dir=None):
+    """
+    YOLO-only person mode: does this video contain any human?
+
+    Identical to mode 1 except the Qwen confirmation stage is skipped
+    entirely. No LM Studio dependency, ~60x faster per confirmed frame
+    (YOLO ~40ms vs Qwen ~2.5s), but subject to YOLO's false positive
+    rate — typically 5-15% on CCTV depending on shadows, reflections,
+    pets, and vehicles in the frame.
+
+    Short-circuits on the first frame with a YOLO person detection.
+    When matches_dir is provided, saves a crop of that person using the
+    same naming convention and destination scheme as mode 1.
+
+    Args:
+        video_path  : path to the video file
+        yolo_model  : loaded YOLO model
+        matches_dir : optional directory to save the human crop into.
+                      If None, no crop is saved.
+
+    Returns:
+        True   — at least one frame had a YOLO person detection
+        False  — no frame had any YOLO person detection
+        None   — analysis failed (caller should keep the file)
+    """
+    duration = get_video_duration(video_path)
+    plan = _compute_frame_plan(duration, FRAME_CONFIG_PERSON)
+    if plan is None:
+        cprint("    Could not determine video duration.", C.YELLOW)
+        return None
+    num_frames, interval = plan
+    width = FRAME_CONFIG_PERSON["width"]
+
+    cprint(f"    Duration {duration:.1f}s -> {num_frames} frames "
+           f"(every {interval:.1f}s, {width}px wide, streamed)", C.DIM)
+
+    frame_count = 0
+    for frame_idx, jpeg_bytes in enumerate(
+        stream_frames(video_path, num_frames, interval, width), 1
+    ):
+        frame_count += 1
+        stats.frames_extracted += 1
+        tag = f"Frame {frame_idx}/{num_frames}"
+
+        try:
+            pil_image = Image.open(io.BytesIO(jpeg_bytes)).convert("RGB")
+        except Exception as e:
+            cprint(f"    {tag}: decode error: {e}", C.RED)
+            continue
+
+        person_found, conf, yolo_elapsed, best_box = yolo_detect_person(
+            pil_image, yolo_model
+        )
+
+        if not person_found:
+            cprint(f"    {tag}: YOLO -> no person "
+                   f"({yolo_elapsed*1000:.0f} ms)", C.DIM)
+            continue
+
+        cprint(f"    {tag}: YOLO -> PERSON (conf {conf:.2f}, "
+               f"{yolo_elapsed*1000:.0f} ms) -- keep, stop scanning",
+               C.BRIGHT_GREEN, bold=True)
+
+        if matches_dir is not None and best_box is not None:
+            _save_person_crop(
+                pil_image, best_box, matches_dir,
+                Path(video_path).stem, frame_idx, conf,
+            )
+
+        return True
 
     if frame_count == 0:
         cprint("    No frames could be streamed.", C.YELLOW)
@@ -432,6 +523,9 @@ def check_video_face_target(video_path, yolo_model,
           returns "target_found_hair".
         - Saves the highest hair_frac crop from the video to matches_dir
           (prefixed with "HAIR_" so it's easy to distinguish).
+        - NOTE: this tier is currently DISABLED via HAIR_MATCH_THRESHOLD >
+          1.0 in config/settings.py. The bookkeeping below still runs but
+          hair_match_frames can never advance past 0.
 
       Hair logging (CSV, observation only):
         - If hair_log is a list, every person crop appends one row.

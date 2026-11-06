@@ -7,13 +7,20 @@ Run:
 
 Modes:
   1. Person detection    — keep videos containing any human
-                           (optionally saves a crop of each confirmed human
-                            to logs/person_matches/run_YYYYMMDD_HHMMSS/)
+                           (YOLO + Qwen confirmation; saves a crop of
+                            each confirmed human to
+                            logs/person_matches/run_YYYYMMDD_HHMMSS/)
   2. Female detection    — keep videos containing a female
   3. Male detection      — keep videos containing a male
   4. Target match        — flag videos containing a specific person
                            by FACE (high confidence) or by HAIR (medium
                            confidence). Flag only — never deletes.
+  5. Person detection (YOLO only)
+                         — keep videos containing any human, no LM
+                           Studio required. Faster than mode 1 but
+                           subject to YOLO false positives. Saves a
+                           crop of each detected human to
+                           logs/yolo_person_matches/run_YYYYMMDD_HHMMSS/
 
 Startup only verifies the YOLO model file exists and prints the menu.
 Expensive resources are loaded lazily, on first use:
@@ -25,10 +32,11 @@ Expensive resources are loaded lazily, on first use:
   - InsightFace models : loaded only in Mode 4, one for reference photos
                           and one for footage crops (different det_sizes).
 
-Mode 1 saves human crops to logs/person_matches/run_*/; mode 4 saves
-face/hair crops to logs/matches/run_*/. Both use per-run timestamped
-directories. Only mode 4 writes a hair_stats.csv, and only mode 4 has
-two flagging confidence tiers (matched / matched_hair).
+Modes 1 and 5 save human crops to logs/person_matches/run_*/ and
+logs/yolo_person_matches/run_*/ respectively — the different
+subdirectories let you compare Qwen-confirmed vs YOLO-only detections
+side by side. Mode 4 saves face/hair crops to logs/matches/run_*/ and
+is the only mode that writes hair_stats.csv or has two confidence tiers.
 
 The folder path is always prompted after the mode (and target photos, for
 mode 4) is selected. No path is accepted at the command line.
@@ -44,6 +52,7 @@ if str(_PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(_PROJECT_ROOT))
 # ---------------------------------------------------------------------------
 
+import csv
 import os
 import time
 from datetime import datetime
@@ -66,6 +75,7 @@ from src.banner import C, cprint, section_header, print_banner
 from src.logging_setup import init_logging, write_json_summary, close_logging
 from src.pipeline import (
     check_video_person,
+    check_video_person_yolo,
     check_video_gender,
     check_video_male,
     check_video_face_target,
@@ -103,7 +113,7 @@ _face_app_ref_cache = None        # InsightFace reference model (mode 4)
 def _get_yolo_model():
     """
     Return the shared YOLO model, loading it on first use and caching it
-    for the rest of the session.
+    for the rest of the session.        m1, m2, m3, m4 = st.columns(4)
 
     Every mode needs YOLO, so this is called from the main loop after the
     mode's other preconditions (LM Studio for modes 1-3) have been checked.
@@ -276,6 +286,25 @@ def _print_person_result(result, bucket, is_delete):
                C.YELLOW, bold=True)
 
 
+def _print_person_yolo_result(result, bucket, is_delete):
+    """
+    Print helper for mode 5 (YOLO-only person detection).
+
+    Nearly identical to _print_person_result but the success message
+    says "DETECTED" instead of "CONFIRMED" — there's no Qwen second
+    opinion in this mode, so it's honest about the evidence level.
+    """
+    if result is True:
+        cprint("  RESULT: HUMAN DETECTED (YOLO) -> KEEP",
+               C.BRIGHT_GREEN, bold=True)
+    elif result is False:
+        cprint("  RESULT: NO HUMAN -> DELETE CANDIDATE",
+               C.BRIGHT_RED, bold=True)
+    else:
+        cprint("  RESULT: Analysis failed -> KEEPING for safety",
+               C.YELLOW, bold=True)
+
+
 def _print_female_result(result, bucket, is_delete):
     if result == "female":
         cprint("  RESULT: FEMALE CONFIRMED -> KEEP",
@@ -328,7 +357,7 @@ def _print_target_result(result, bucket, is_delete):
 # menu behaviour and which preconditions are checked before running:
 #   needs_qwen     : mode requires LM Studio (modes 1-3)
 #   needs_target   : mode requires target reference photos (mode 4)
-#   needs_crop_dir : mode saves crops to logs/<crop_dir_slug>/run_*/ (mode 1)
+#   needs_crop_dir : mode saves crops to logs/<crop_dir_slug>/run_*/ (modes 1, 5)
 #   crop_dir_slug  : subdirectory name under logs/ (used with needs_crop_dir)
 
 MODES = {
@@ -342,8 +371,8 @@ MODES = {
         "frame_config": FRAME_CONFIG_PERSON,
         "needs_qwen": True,
         "needs_target": False,
-        "needs_crop_dir": True,        # CHANGE 1
-        "crop_dir_slug": "person_matches",  # CHANGE 1
+        "needs_crop_dir": True,
+        "crop_dir_slug": "person_matches",
     },
     "2": {
         "name": "Female detection",
@@ -375,6 +404,21 @@ MODES = {
         "frame_config": FRAME_CONFIG_FACE,
         "needs_qwen": False,
         "needs_target": True,
+    },
+    "5": {
+        "name": "Person detection (YOLO only)",
+        "description": "Keep clips containing any human. No LM Studio "
+                       "required. Faster than mode 1 but subject to "
+                       "YOLO false positives. Saves a crop of each "
+                       "detected human.",
+        "pipeline_fn": check_video_person_yolo,
+        "classify_fn": _classify_person,
+        "print_result": _print_person_yolo_result,
+        "frame_config": FRAME_CONFIG_PERSON,
+        "needs_qwen": False,
+        "needs_target": False,
+        "needs_crop_dir": True,
+        "crop_dir_slug": "yolo_person_matches",
     },
 }
 
@@ -414,7 +458,10 @@ def _show_menu():
     section_header("MAIN MENU")
 
     delete_color = C.BRIGHT_RED if _delete_mode else C.BRIGHT_GREEN
-    delete_str = "ON  (WILL DELETE)" if _delete_mode else "OFF (dry run)"
+    if _delete_mode:
+        delete_str = "ON  (WILL DELETE — modes 1, 2, 3, 5 only)"
+    else:
+        delete_str = "OFF (dry run)"
     cprint(f"  Delete mode : {delete_str}", delete_color, bold=True)
 
     if _lm_studio_ok is True:
@@ -439,7 +486,8 @@ def _show_menu():
                f"{cfg['min_frames']}-{cfg['max_frames']} frames", C.DIM)
 
     print()
-    cprint("  [d] Toggle delete mode (modes 1-3 only)", C.WHITE)
+    cprint("  [d] Toggle delete mode (does not affect mode 4 — flag-only)",
+           C.WHITE)
     cprint("  [q] Quit", C.WHITE)
     print()
 
@@ -539,7 +587,7 @@ def _prompt_target_photos():
 def _build_crop_context(mode):
     """
     Build a context dict for modes that save crops but don't need target
-    reference photos (currently only mode 1).
+    reference photos (modes 1 and 5).
 
     Creates a per-run directory under logs/<crop_dir_slug>/run_YYYYMMDD_HHMMSS/
     and returns {"matches_dir": <path>} so the pipeline function can save
@@ -552,7 +600,6 @@ def _build_crop_context(mode):
     Returns:
         dict: context to splat as **kwargs into the pipeline function
     """
-    # CHANGE 2 — new helper function
     ts = datetime.now().strftime("%Y%m%d_%H%M%S")
     slug = mode.get("crop_dir_slug", "crops")
     matches_dir = LOGS_DIR / slug / f"run_{ts}"
@@ -739,10 +786,13 @@ def _write_hair_csv(hair_log, matches_dir):
                "hair_hue", "hair_frac", "matched"]
 
     try:
+        # Use the csv module rather than hand-joining strings, so that any
+        # filename containing a comma is properly quoted/escaped.
         with open(csv_path, "w", encoding="utf-8", newline="") as f:
-            f.write(",".join(columns) + "\n")
+            writer = csv.writer(f)
+            writer.writerow(columns)
             for row in sorted_log:
-                f.write(",".join(str(row[c]) for c in columns) + "\n")
+                writer.writerow([row[c] for c in columns])
         cprint(f"\n[+] Hair stats written to: {csv_path}", C.BRIGHT_CYAN)
     except Exception as e:
         cprint(f"  WARN: could not write hair_stats.csv: {e}", C.YELLOW)
@@ -779,9 +829,9 @@ def _run_batch(folder, yolo_model, mode, context=None):
     Shared batch loop used by every mode.
 
     `context` carries the extra kwargs the pipeline function needs:
-      - Modes 1: {"matches_dir": <path>} (for saving person crops)
-      - Modes 4: {"target_embedding", "face_app", "threshold",
-                  "matches_dir", "hair_signature", "hair_log"}
+      - Modes 1, 5: {"matches_dir": <path>} (for saving person crops)
+      - Modes 4:    {"target_embedding", "face_app", "threshold",
+                     "matches_dir", "hair_signature", "hair_log"}
       - Modes 2, 3: None / empty dict
 
     Args:
@@ -801,6 +851,9 @@ def _run_batch(folder, yolo_model, mode, context=None):
     buckets = {}
 
     cfg = mode["frame_config"]
+    
+    # Determine the mode key (e.g., "1", "5") for the JSON summary
+    mode_key = next((k for k, v in MODES.items() if v is mode), mode.get("name", "?"))
 
     print()
     cprint(f"Found {len(videos)} video(s) in {folder}",
@@ -857,7 +910,7 @@ def _run_batch(folder, yolo_model, mode, context=None):
     summary = {
         "started_at": pipeline_start_iso,
         "ended_at": datetime.now().isoformat(),
-        "mode": mode["name"],
+        "mode": mode_key, # Save just the key (e.g., "5") instead of the name
         "folder": folder,
         "delete_mode": (_delete_mode if not mode["needs_target"] else False),
         "qwen_model": LM_STUDIO_MODEL,
@@ -888,7 +941,12 @@ def _run_batch(folder, yolo_model, mode, context=None):
             "hair_matches_found": stats.hair_matches_found,
             "matches_dir": str(context.get("matches_dir", "")),
         }
-    elif mode.get("needs_crop_dir"):     # CHANGE 3 — record crop dir in JSON
+        # Also expose crops.matches_dir so the app.py-side reader has a
+        # single canonical key to look for, matching modes 1 and 5.
+        summary["crops"] = {
+            "matches_dir": str(context.get("matches_dir", "")),
+        }
+    elif mode.get("needs_crop_dir"):
         summary["crops"] = {
             "matches_dir": str(context.get("matches_dir", "")),
         }
@@ -991,7 +1049,7 @@ def main():
 
             # Step 1 — LM Studio check (only if the mode needs it).
             # Fail-fast here means we don't load YOLO for a mode that
-            # cannot run anyway.
+            # cannot run anyway. Modes 4 and 5 skip this entirely.
             if mode["needs_qwen"] and not _ensure_lm_studio():
                 cprint("", C.RESET)
                 cprint("  ERROR: This mode requires LM Studio, which is "
@@ -1008,7 +1066,8 @@ def main():
                 continue
 
             # Step 3 — Build mode-specific context.
-            # Mode 4 needs target photos; mode 1 needs only a crop directory.
+            # Mode 4 needs target photos; modes 1 and 5 need only a crop
+            # directory. Modes 2 and 3 need no context at all.
             context = None
             if mode["needs_target"]:
                 photos = _prompt_target_photos()
@@ -1017,7 +1076,7 @@ def main():
                 context = _build_target_context(photos)
                 if context is None:
                     continue
-            elif mode.get("needs_crop_dir"):   # CHANGE 4 — wire crop dir
+            elif mode.get("needs_crop_dir"):
                 context = _build_crop_context(mode)
 
             # Step 4 — Folder prompt.

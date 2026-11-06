@@ -20,6 +20,7 @@ from pathlib import Path
 # The VLM confirmation stage. Runs only on frames YOLO has already flagged.
 
 LM_STUDIO_MODEL = "qwen2.5-vl-7b-instruct"
+# LM_STUDIO_MODEL = "qwen2.5-vl-3b-instruct"
 LM_STUDIO_URL = "http://localhost:1234/v1/chat/completions"
 LM_STUDIO_HEALTH_URL = "http://localhost:1234/v1/models"
 
@@ -75,7 +76,7 @@ PERSON_CLASS_ID = 0
 
 # Minimum confidence for YOLO to flag a detection. Higher = fewer false
 # positives at the cost of missing weak/distant detections.
-YOLO_CONF_THRESHOLD = 0.5
+YOLO_CONF_THRESHOLD = 0.35
 
 
 # =============================================================================
@@ -83,16 +84,19 @@ YOLO_CONF_THRESHOLD = 0.5
 # =============================================================================
 # Different modes have different frame needs:
 #
-#   - Person mode: just needs to see "any human". A person is a person
-#     at 512px, no matter how small the face. 7s intervals give good
-#     temporal coverage with minimal Qwen cost.
+#   - Person mode: the question is "is any human visible?" — distant people
+#     are reliably caught at 1024px, and 3s intervals give dense temporal
+#     coverage. This is deliberately more expensive than the earlier
+#     512px / 7s configuration (which missed distant people and short
+#     appearances). The extra Qwen load in mode 1 is the accepted cost
+#     of fewer false negatives.
 #
 #   - Gender modes: need to see faces clearly enough for the VLM to
 #     classify gender. At 512px, faces are ~10px tall on typical CCTV
 #     footage — too small for reliable classification. At 768px they're
 #     ~15px — still marginal but meaningfully better. 1024px (~20px) is
 #     better still, but the vision-token cost is 3.7x that of 512px for
-#     maybe a small accuracy gain. 768px is the sweet spot.
+#     maybe a small accuracy gain. 768px is the sweet spot here.
 #
 #   - Target mode: face recognition needs the highest resolution. Faces
 #     are small in CCTV; 512 or 768px throws away pixels. 1920px matches
@@ -106,10 +110,10 @@ YOLO_CONF_THRESHOLD = 0.5
 #   width            : downscale width in pixels
 
 FRAME_CONFIG_PERSON = {
-    "interval_seconds": 7,
+    "interval_seconds": 3,
     "min_frames": 4,
-    "max_frames": 12,
-    "width": 512,
+    "max_frames": 30,
+    "width": 1024,
 }
 
 FRAME_CONFIG_GENDER = {
@@ -138,6 +142,8 @@ VIDEO_EXTENSIONS = [".dav", ".mp4", ".avi", ".mkv", ".mov"]
 #   True  -> actually delete videos.
 # Note: the interactive menu has its own session-only toggle that starts
 # from this value on every fresh launch. See src/cli.py.
+# Mode 4 (target match) is flag-only and never deletes — this switch has
+# no effect in that mode.
 DELETE_FILES = False
 
 
@@ -242,16 +248,19 @@ MIN_FACE_SIZE_PX = 25
 # =============================================================================
 # HAIR COLOR MATCHING (MODE 4, SECONDARY FLAG + CSV LOGGING)
 # =============================================================================
-# Two distinct features live in this section:
+# Two features live in this section. Only the first one is currently
+# active in this deployment:
 #
-#   1. CSV logging (observation only): every person crop gets a row in
+#   1. CSV logging (ACTIVE): every person crop gets a row in
 #      hair_stats.csv recording its hair hue and how much of its head
 #      region matches the target's hair color. No decision is made.
 #
-#   2. Video-level flag (secondary bucket): if enough frames in a video
-#      contain a person whose hair matches the target, the whole video is
-#      placed in the "hair matched" bucket. This is a SEPARATE bucket from
-#      face matches — you review them in whatever order you prefer.
+#   2. Video-level flag (DISABLED — see HAIR_MATCH_THRESHOLD below): if
+#      enough frames contain a person whose hair matches the target, the
+#      video is placed in the "hair matched" bucket. This is a SEPARATE
+#      bucket from face matches. The code path exists in
+#      src/pipeline.check_video_face_target but is unreachable while
+#      HAIR_MATCH_THRESHOLD > 1.0.
 #
 # Both features run only in Mode 4. Both are flag-only; nothing is ever
 # deleted based on hair.
@@ -295,12 +304,22 @@ HAIR_LOG_TOP_N = 10
 # --- Feature 2: video-level hair flag ---
 
 # Minimum fraction of head pixels that must fall within the target's hue
-# band for a single crop to count as a hair match. 0.95 = "at least 95%
-# of qualifying head pixels match the target hue" — very strict, so most
-# warm-toned surfaces (walls, clothing) don't cross the line.
+# band for a single crop to count as a hair match.
+#
+# hair_match_score() returns `fraction` as a ratio in [0.0, 1.0]. Any
+# value > 1.0 therefore disables the flag tier entirely — the check
+# `hair_frac >= HAIR_MATCH_THRESHOLD` can never be True.
+#
+# NOTE: the current value (1.01) DISABLES the hair-flag tier by design.
+# The threshold was originally tuned around 0.95 ("at least 95% of
+# qualifying head pixels match the target hue"). It sits above 1.0 in
+# this deployment because the temporal-vote signal alone produced too
+# many false positives. CSV logging is unaffected. Lower to 0.95 (or
+# whatever value you prefer) to re-enable the "hair matched" bucket.
 HAIR_MATCH_THRESHOLD = 1.01
 
 # Temporal voting: require this many distinct frames with a hair match
 # before the entire video is placed in the "hair matched" bucket.
 # Suppresses single-frame noise (a blurry frame, a coincidental background).
+# Has no effect while HAIR_MATCH_THRESHOLD is above 1.0.
 HAIR_MATCH_MIN_FRAMES = 2

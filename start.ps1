@@ -1,30 +1,47 @@
-# ============================================================================
-# Umbrella Security Solutions - CCTV scanner launcher
-# ============================================================================
-# Runs the interactive menu. Folder path is prompted after mode selection.
-#
-# Usage:
-#   .\start.ps1
-# ============================================================================
+param(
+    [switch]$Gui,
+    [switch]$Cli
+)
 
-$venvPython = Join-Path $PSScriptRoot "venv\Scripts\python.exe"
+$ErrorActionPreference = "Stop"
+Set-Location -Path $PSScriptRoot
 
-# Fail fast if the venv is missing.
-if (-not (Test-Path $venvPython)) {
-    Write-Host ""
-    Write-Host "ERROR: Virtual environment not found." -ForegroundColor Red
-    Write-Host "  Expected at: $venvPython" -ForegroundColor Yellow
-    Write-Host ""
-    Write-Host "  Create it with:" -ForegroundColor White
-    Write-Host "    cd `"$PSScriptRoot`"" -ForegroundColor Gray
-    Write-Host "    python -m venv venv" -ForegroundColor Gray
-    Write-Host "    .\venv\Scripts\Activate.ps1" -ForegroundColor Gray
-    Write-Host "    pip install -r requirements.txt" -ForegroundColor Gray
-    Write-Host ""
+if (-not (Test-Path ".\venv\Scripts\Activate.ps1")) {
+    Write-Host "[ERROR] Virtual environment not found at .\venv" -ForegroundColor Red
+    Write-Host "Please run: python -m venv venv" -ForegroundColor Yellow
     exit 1
 }
 
-# Run the pipeline.
-#   -m src.cli  tells Python to treat 'src' as a package so all the
-#               internal 'from src.xxx import ...' statements resolve.
-& $venvPython -m src.cli
+# Activate the virtual environment
+. .\venv\Scripts\Activate.ps1
+
+# --- Direct Launch Shortcuts ---
+if ($Gui) {
+    Write-Host "Launching Visual Dashboard..." -ForegroundColor Magenta
+    streamlit run dashboard/app.py
+    exit 0
+}
+
+if ($Cli) {
+    Write-Host "Launching Terminal CLI..." -ForegroundColor Green
+    python -m src.cli
+    exit 0
+}
+
+# --- Interactive Menu ---
+Write-Host "======================================================================" -ForegroundColor Cyan
+Write-Host "                  N V R   V I S I O N   A I" -ForegroundColor White
+Write-Host "======================================================================" -ForegroundColor Cyan
+Write-Host "  [1] Terminal Interface (CLI)" -ForegroundColor Green
+Write-Host "  [2] Visual Dashboard (Streamlit GUI)" -ForegroundColor Magenta
+Write-Host "======================================================================" -ForegroundColor Cyan
+
+$choice = Read-Host "Select interface [1/2] (default: 2)"
+
+if ($choice -eq "1") {
+    Write-Host "Launching Terminal CLI..." -ForegroundColor Green
+    python -m src.cli
+} else {
+    Write-Host "Launching Streamlit Dashboard..." -ForegroundColor Magenta
+    streamlit run dashboard/app.py
+}
