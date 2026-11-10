@@ -1,7 +1,7 @@
 import sys
 from pathlib import Path
 
-# 1. Ensure project root is on sys.path so 'src' and 'config' can be found
+# 1. Ensure project root is on sys.path
 _PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(_PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(_PROJECT_ROOT))
@@ -10,19 +10,18 @@ import os
 import time
 import queue
 import threading
+from concurrent.futures import ThreadPoolExecutor
 import requests
 from requests.auth import HTTPDigestAuth
 from datetime import datetime
 import io
-import numpy as np
+import argparse
 from PIL import Image, ImageDraw
 
-# 2. Load environment variables (NVR credentials)
 from dotenv import load_dotenv
 load_dotenv()
 
-# 3. Local imports
-from config.settings import MODEL_PATH, YOLO_CONF_THRESHOLD, LOGS_DIR  # <-- This fixes LOGS_DIR
+from config.settings import MODEL_PATH, YOLO_CONF_THRESHOLD, LOGS_DIR
 from src.banner import C, cprint, print_banner
 from src.detectors.person import yolo_detect_person
 from src.vlm import qwen_confirm_person
@@ -35,19 +34,23 @@ NVR_CREDENTIALS = {
     os.getenv("NVR1_IP"): {"user": os.getenv("NVR1_USER"), "pass": os.getenv("NVR1_PASS")},
     os.getenv("NVR2_IP"): {"user": os.getenv("NVR2_USER"), "pass": os.getenv("NVR2_PASS")}
 }
-# Clean up any NVRs that weren't set in the .env file
 NVR_CREDENTIALS = {k: v for k, v in NVR_CREDENTIALS.items() if k is not None}
 
 ALERTS_DIR = LOGS_DIR / "alerts"
-USE_QWEN = True  # Set to False if you only want YOLO
-DEBOUNCE_SECONDS = 15  # Wait 15s before alerting for the same camera again
+LIVE_FRAMES_DIR = LOGS_DIR / "alerts" / "live"
+
+USE_QWEN = True
+DEBOUNCE_SECONDS = 30  # Increased to 30s to prevent hallway spam
+NUM_WORKERS = 4        # Hardcoded to 4 as requested
 
 # =============================================================================
-# WORKER & QUEUE
+# THREADING & QUEUE SETUP
 # =============================================================================
-# This queue holds motion events. The listener threads push to it,
-# and the AI worker thread pulls from it.
 motion_queue = queue.Queue(maxsize=100)
+
+# A set to keep track of cameras currently being processed to prevent duplicates
+active_cameras = set()
+active_cameras_lock = threading.Lock()
 
 # Keep track of the last alert time for each camera to prevent spamming
 last_alert_time = {}
@@ -64,104 +67,113 @@ def get_snapshot(nvr_ip, channel):
         )
         response.raise_for_status()
         return response.content
-    except Exception as e:
-        print(f"[-] Snapshot failed for {nvr_ip} Ch{channel}: {e}")
+    except Exception:
         return None
 
-def ai_worker(yolo_model):
-    """Pulls motion events from the queue and runs AI on them."""
-    cprint("[+] AI Worker thread started. Waiting for motion events...", C.CYAN)
+def process_motion_event(nvr_ip, channel, yolo_model, cleanup_live=True):
+    """Processes a single motion event (runs in a thread)."""
+    cam_key = f"{nvr_ip}_Ch{channel}"
     
-    while True:
+    # 1. DEDUPLICATION: If this camera is already being processed, skip it.
+    with active_cameras_lock:
+        if cam_key in active_cameras:
+            return 
+        active_cameras.add(cam_key)
+        
+    try:
+        # 2. DEBOUNCE: Skip if we just alerted for this camera recently
+        now = time.time()
+        if cam_key in last_alert_time and (now - last_alert_time[cam_key]) < DEBOUNCE_SECONDS:
+            return
+        
+        # 3. Grab Snapshot
+        jpeg_bytes = get_snapshot(nvr_ip, channel)
+        if not jpeg_bytes:
+            return
+            
+        pil_image = Image.open(io.BytesIO(jpeg_bytes)).convert("RGB")
+        
+        # 4. Run YOLO
+        t0 = time.perf_counter()
+        person_found, conf, _, best_box = yolo_detect_person(pil_image, yolo_model)
+        yolo_time = (time.perf_counter() - t0) * 1000
+        
+        # --- SAVE LIVE INSPECTION FRAME ---
         try:
-            # Get an event from the queue
-            event = motion_queue.get(timeout=1)
-            nvr_ip, channel = event
+            draw_img = pil_image.copy()
+            draw = ImageDraw.Draw(draw_img)
             
-            # Debounce: Skip if we just processed this camera recently
-            cam_key = f"{nvr_ip}_Ch{channel}"
-            now = time.time()
-            if cam_key in last_alert_time and (now - last_alert_time[cam_key]) < DEBOUNCE_SECONDS:
-                motion_queue.task_done()
-                continue
+            if person_found and best_box is not None:
+                x1, y1, x2, y2 = map(int, best_box)
+                draw.rectangle([x1, y1, x2, y2], outline="#22c55e", width=4)
+                draw.text((x1 + 5, max(0, y1 - 15)), f"Person {conf:.2f}", fill="#22c55e")
+            else:
+                draw.text((20, 20), "YOLO: No Person", fill="#ef4444")
+                
+            LIVE_FRAMES_DIR.mkdir(parents=True, exist_ok=True)
+            timestamp = time.time()
+            frame_path = LIVE_FRAMES_DIR / f"frame_{timestamp}.jpg"
+            draw_img.save(frame_path, quality=85)
             
+            # ONLY CLEAN UP IF ENABLED
+            if cleanup_live:
+                for old_frame in LIVE_FRAMES_DIR.glob("frame_*.jpg"):
+                    if timestamp - old_frame.stat().st_mtime > 10:
+                        try: old_frame.unlink()
+                        except Exception: pass
+        except Exception:
+            pass 
+        # ----------------------------------
+
+        if not person_found:
+            cprint(f"    [{nvr_ip} Ch{channel}] Motion ignored (YOLO: no person, {yolo_time:.0f}ms)", C.DIM)
+            return
+            
+        cprint(f"    [{nvr_ip} Ch{channel}] YOLO found a person (conf {conf:.2f}) -> Running Qwen...", C.BRIGHT_YELLOW)
+        
+        # 5. Run Qwen
+        is_confirmed = True
+        if USE_QWEN:
+            result, qwen_time = qwen_confirm_person(jpeg_bytes)
+            if result is None:
+                cprint(f"    [{nvr_ip} Ch{channel}] Qwen error, skipping.", C.RED)
+                is_confirmed = False
+            elif not result:
+                cprint(f"    [{nvr_ip} Ch{channel}] Qwen says NO (ignored, {qwen_time:.2f}s)", C.YELLOW)
+                is_confirmed = False
+            else:
+                cprint(f"    [{nvr_ip} Ch{channel}] Qwen CONFIRMED YES ({qwen_time:.2f}s)", C.BRIGHT_GREEN)
+        
+        # 6. Save the alert
+        if is_confirmed:
             last_alert_time[cam_key] = now
+            ALERTS_DIR.mkdir(parents=True, exist_ok=True)
+            timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+            filename = ALERTS_DIR / f"NVR_{nvr_ip}_Ch{channel:02d}_{timestamp}.jpg"
+            pil_image.save(filename, quality=90)
+            cprint(f"    [!] ALERT SAVED: {filename.name}", C.BRIGHT_RED, bold=True)
             
-            # 1. Grab Snapshot
-            jpeg_bytes = get_snapshot(nvr_ip, channel)
-            if not jpeg_bytes:
-                motion_queue.task_done()
-                continue
-                
-            pil_image = Image.open(io.BytesIO(jpeg_bytes)).convert("RGB")
-            
-            # 2. Run YOLO
-            t0 = time.perf_counter()
-            person_found, conf, _, best_box = yolo_detect_person(pil_image, yolo_model)
-            yolo_time = (time.perf_counter() - t0) * 1000
+    except Exception as e:
+        cprint(f"[-] Error processing {cam_key}: {e}", C.RED)
+    finally:
+        with active_cameras_lock:
+            active_cameras.discard(cam_key)
 
-            # --- SAVE LIVE INSPECTION FRAME ---
+def ai_manager(yolo_model, cleanup_live=True):
+    cprint(f"[+] AI Manager started. Using {NUM_WORKERS} concurrent worker threads.", C.CYAN)
+    
+    with ThreadPoolExecutor(max_workers=NUM_WORKERS) as executor:
+        while True:
             try:
-                # Create a copy to draw on
-                draw_img = pil_image.copy()
-                draw = ImageDraw.Draw(draw_img)
-                
-                # Draw the box if a person was found
-                if person_found and best_box is not None:
-                    x1, y1, x2, y2 = map(int, best_box)
-                    draw.rectangle([x1, y1, x2, y2], outline="#22c55e", width=4)
-                    draw.text((x1 + 5, max(0, y1 - 15)), f"Person {conf:.2f}", fill="#22c55e")
-                else:
-                    # If no person, write "No Person" on the frame
-                    draw.text((20, 20), "YOLO: No Person", fill="#ef4444")
-                    
-                # Save it to a static file so the dashboard can pick it up
-                ALERTS_DIR.mkdir(parents=True, exist_ok=True)
-                draw_img.save(ALERTS_DIR / "latest_inspection.jpg", quality=85)
-            except Exception as e:
-                pass # Don't crash the worker if image saving fails
-            # ----------------------------------
-            
-            if not person_found:
-                cprint(f"    [{nvr_ip} Ch{channel}] Motion ignored (YOLO: no person, {yolo_time:.0f}ms)", C.DIM)
+                nvr_ip, channel = motion_queue.get(timeout=1)
+                executor.submit(process_motion_event, nvr_ip, channel, yolo_model, cleanup_live)
                 motion_queue.task_done()
+            except queue.Empty:
                 continue
-                
-            cprint(f"    [{nvr_ip} Ch{channel}] YOLO found a person (conf {conf:.2f}) -> Running Qwen...", C.BRIGHT_YELLOW)
-            
-            # 3. Run Qwen (if enabled)
-            is_confirmed = True
-            if USE_QWEN:
-                result, qwen_time = qwen_confirm_person(jpeg_bytes)
-                if result is None:
-                    cprint(f"    [{nvr_ip} Ch{channel}] Qwen error, skipping.", C.RED)
-                    is_confirmed = False
-                elif not result:
-                    cprint(f"    [{nvr_ip} Ch{channel}] Qwen says NO (ignored, {qwen_time:.2f}s)", C.YELLOW)
-                    is_confirmed = False
-                else:
-                    cprint(f"    [{nvr_ip} Ch{channel}] Qwen CONFIRMED YES ({qwen_time:.2f}s)", C.BRIGHT_GREEN)
-            
-            # 4. Save the alert
-            if is_confirmed:
-                ALERTS_DIR.mkdir(parents=True, exist_ok=True)
-                timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-                filename = ALERTS_DIR / f"NVR_{nvr_ip}_Ch{channel:02d}_{timestamp}.jpg"
-                pil_image.save(filename, quality=90)
-                cprint(f"    [!] ALERT SAVED: {filename.name}", C.BRIGHT_RED, bold=True)
-            
-            motion_queue.task_done()
-            
-        except queue.Empty:
-            continue
-        except Exception as e:
-            cprint(f"[-] Worker error: {e}", C.RED)
+            except Exception as e:
+                cprint(f"[-] Manager error: {e}", C.RED)
 
-# =============================================================================
-# LISTENER THREADS
-# =============================================================================
 def listen_to_nvr(nvr_ip):
-    """Connects to the NVR event stream and pushes motion starts to the queue."""
     creds = NVR_CREDENTIALS[nvr_ip]
     url = f"http://{nvr_ip}/cgi-bin/eventManager.cgi?action=attach&codes=[VideoMotion]"
     
@@ -186,26 +198,25 @@ def listen_to_nvr(nvr_ip):
                     ch_num = None
                     for part in parts:
                         if part.startswith("index="):
-                            # index 0 = Channel 1
                             ch_num = int(part.split('=')[1]) + 1
                             break
                     
                     if ch_num:
-                        # Push to queue non-blocking
                         try:
                             motion_queue.put_nowait((nvr_ip, ch_num))
                         except queue.Full:
-                            pass # Ignore if queue is backed up
+                            pass 
                             
-        except Exception as e:
-            time.sleep(5) # Wait before reconnecting
+        except Exception:
+            time.sleep(5)
 
-# =============================================================================
-# MAIN
-# =============================================================================
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--no-clean", action="store_true", help="Keep all live frames")
+    args = parser.parse_args()
+
     print_banner()
-    cprint("Starting Background Motion AI Service", C.BRIGHT_WHITE, bold=True)
+    cprint("Starting Background Motion AI Service (Multithreaded)", C.BRIGHT_WHITE, bold=True)
     
     if MODEL_PATH is None:
         cprint("ERROR: YOLO model not found.", C.RED)
@@ -214,16 +225,13 @@ if __name__ == "__main__":
     cprint("Loading YOLO model...", C.BLUE)
     yolo_model = YOLO(str(MODEL_PATH))
     
-    # Start the AI worker thread
-    worker_thread = threading.Thread(target=ai_worker, args=(yolo_model,), daemon=True)
-    worker_thread.start()
+    manager_thread = threading.Thread(target=ai_manager, args=(yolo_model, not args.no_clean), daemon=True)
+    manager_thread.start()
     
-    # Start a listener thread for each NVR
     for ip in NVR_CREDENTIALS.keys():
         listener = threading.Thread(target=listen_to_nvr, args=(ip,), daemon=True)
         listener.start()
     
-    # Keep the main thread alive
     try:
         while True:
             time.sleep(1)

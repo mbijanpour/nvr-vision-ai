@@ -1,0 +1,23 @@
+version: '3.8'
+
+services:
+  nvr-dashboard:
+    build: .
+    container_name: nvr_vision_ai
+    network_mode: "host"  # Required for WebRTC and easy NVR local IP access
+    env_file:
+      - .env
+    volumes:
+      # Mount local folders so data persists outside the container
+      - ./logs:/app/logs
+      - ./models:/app/models
+      - ./assets:/app/assets
+      - ./.env:/app/.env
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+    restart: unless-stopped
