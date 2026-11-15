@@ -12,9 +12,10 @@ Modes:
                             logs/person_matches/run_YYYYMMDD_HHMMSS/)
   2. Female detection    — keep videos containing a female
   3. Male detection      — keep videos containing a male
-  4. Target match        — flag videos containing a specific person
-                           by FACE (high confidence) or by HAIR (medium
-                           confidence). Flag only — never deletes.
+  4. Known faces match   — flag videos containing anyone from the
+                           known-faces database, by FACE (high
+                           confidence) or by HAIR (medium confidence).
+                           Flag only — never deletes.
   5. Person detection (YOLO only)
                          — keep videos containing any human, no LM
                            Studio required. Faster than mode 1 but
@@ -29,8 +30,8 @@ Expensive resources are loaded lazily, on first use:
                           Re-checked on the next attempt after a failure.
   - YOLO model         : loaded when any mode is selected. Cached after
                           first load.
-  - InsightFace models : loaded only in Mode 4, one for reference photos
-                          and one for footage crops (different det_sizes).
+  - Face models        : YOLOv8-Face (detection) and InsightFace ArcFace
+                          (embeddings) are loaded once, in Mode 4 only.
 
 Modes 1 and 5 save human crops to logs/person_matches/run_*/ and
 logs/yolo_person_matches/run_*/ respectively — the different
@@ -38,8 +39,10 @@ subdirectories let you compare Qwen-confirmed vs YOLO-only detections
 side by side. Mode 4 saves face/hair crops to logs/matches/run_*/ and
 is the only mode that writes hair_stats.csv or has two confidence tiers.
 
-The folder path is always prompted after the mode (and target photos, for
-mode 4) is selected. No path is accepted at the command line.
+The folder path is always prompted after the mode is selected. No path is
+accepted at the command line. Mode 4 reads its identities from the
+known-faces database (logs/faces_db.pkl), so no reference photos are
+requested.
 ================================================================================
 """
 
@@ -66,7 +69,8 @@ from config.settings import (
     FRAME_CONFIG_PERSON,
     FRAME_CONFIG_GENDER,
     FRAME_CONFIG_FACE,
-    FACE_MATCH_THRESHOLD,
+    FACE_DB_PATH,
+    KNOWN_FACE_THRESHOLD,
     HAIR_LOG_ENABLED,
     HAIR_LOG_TOP_N,
 )
@@ -81,7 +85,6 @@ from src.pipeline import (
     check_video_face_target,
     find_videos,
 )
-from src.hair import build_hair_signature
 from src.vlm import check_lm_studio
 
 
@@ -101,9 +104,9 @@ _delete_mode = DELETE_FILES
 _lm_studio_ok = None
 
 # Cached models, loaded on first use and kept for the rest of the session.
-_yolo_model_cache = None          # YOLO — used by every mode
-_face_app_cache = None            # InsightFace footage model (mode 4)
-_face_app_ref_cache = None        # InsightFace reference model (mode 4)
+_yolo_model_cache = None          # YOLO person detector — used by every mode
+_face_detector_cache = None       # YOLOv8-Face detector (mode 4)
+_arcface_cache = None             # InsightFace ArcFace embedder (mode 4)
 
 
 # =============================================================================
@@ -113,16 +116,7 @@ _face_app_ref_cache = None        # InsightFace reference model (mode 4)
 def _get_yolo_model():
     """
     Return the shared YOLO model, loading it on first use and caching it
-    for the rest of the session.        m1, m2, m3, m4 = st.columns(4)
-
-    Every mode needs YOLO, so this is called from the main loop after the
-    mode's other preconditions (LM Studio for modes 1-3) have been checked.
-    Doing it in this order means a failed LM Studio check leaves YOLO
-    unloaded — no wasted GPU memory or startup time.
-
-    Returns:
-        YOLO model, or None if MODEL_PATH was not resolved at startup
-        (which would already have caused an early exit).
+    for the rest of the session.
     """
     global _yolo_model_cache
     if _yolo_model_cache is not None:
@@ -136,48 +130,32 @@ def _get_yolo_model():
     return _yolo_model_cache
 
 
-def _get_face_app():
-    """
-    Return the FOOTAGE face model (det_size=FACE_DET_SIZE), loading it
-    on first use and caching it for the rest of the session.
-
-    Used for detecting faces inside YOLO person crops. Larger det_size
-    catches small faces (20-40px) in CCTV footage.
-
-    Returns:
-        FaceAnalysis instance
-    """
-    global _face_app_cache
-    if _face_app_cache is None:
-        from src.face import load_face_model
-        from config.settings import FACE_DET_SIZE
-        cprint("Loading InsightFace (footage model, det_size="
-               f"{FACE_DET_SIZE[0]})...", C.CYAN)
-        _face_app_cache = load_face_model(det_size=FACE_DET_SIZE)
-    return _face_app_cache
+def _get_face_detector():
+    """Return the shared YOLOv8-Face detector."""
+    global _face_detector_cache
+    if _face_detector_cache is None:
+        from src.face import load_face_detector
+        cprint("[+] Loading YOLOv8-Face detector...", C.CYAN)
+        try:
+            _face_detector_cache = load_face_detector()
+        except RuntimeError as e:
+            cprint(f"ERROR: {e}", C.BRIGHT_RED)
+            return None
+    return _face_detector_cache
 
 
-def _get_face_app_for_references():
-    """
-    Return the REFERENCE face model (det_size=REFERENCE_DET_SIZE), loading
-    it on first use and caching it for the rest of the session.
-
-    Used only for embedding reference photos. Smaller det_size because
-    empirical testing shows SCRFD at 1024 occasionally misses clear faces
-    that 640 reliably catches — and dropping a valid reference photo
-    weakens the target embedding.
-
-    Returns:
-        FaceAnalysis instance
-    """
-    global _face_app_ref_cache
-    if _face_app_ref_cache is None:
-        from src.face import load_face_model
-        from config.settings import REFERENCE_DET_SIZE
-        cprint("Loading InsightFace (reference model, det_size="
-               f"{REFERENCE_DET_SIZE[0]})...", C.CYAN)
-        _face_app_ref_cache = load_face_model(det_size=REFERENCE_DET_SIZE)
-    return _face_app_ref_cache
+def _get_arcface_model():
+    """Return the shared InsightFace ArcFace embedding model."""
+    global _arcface_cache
+    if _arcface_cache is None:
+        from src.face import load_arcface_model
+        cprint("[+] Loading InsightFace ArcFace model...", C.CYAN)
+        try:
+            _arcface_cache = load_arcface_model()
+        except Exception as e:
+            cprint(f"ERROR: could not load ArcFace: {e}", C.BRIGHT_RED)
+            return None
+    return _arcface_cache
 
 
 # =============================================================================
@@ -185,12 +163,7 @@ def _get_face_app_for_references():
 # =============================================================================
 
 def _try_check_lm_studio():
-    """
-    Attempt the LM Studio preflight. Never calls sys.exit().
-
-    Returns:
-        bool: True if the preflight passed, False otherwise
-    """
+    """Attempt the LM Studio preflight. Never calls sys.exit()."""
     try:
         check_lm_studio()
         return True
@@ -199,15 +172,7 @@ def _try_check_lm_studio():
 
 
 def _ensure_lm_studio():
-    """
-    Ensure LM Studio is available for the current session.
-
-    Caches the result. A failure is re-checked on the next mode that needs
-    Qwen, so the user can start the server and try again without restarting.
-
-    Returns:
-        bool: True if LM Studio is available
-    """
+    """Ensure LM Studio is available for the current session."""
     global _lm_studio_ok
     if _lm_studio_ok is True:
         return True
@@ -251,19 +216,7 @@ def _classify_male(result):
 
 
 def _classify_target(result):
-    """
-    Target mode is FLAG-ONLY with two confidence tiers.
-
-    Every branch returns is_delete=False. Even if the session delete
-    toggle is ON, mode 4 will never delete a file.
-
-    Buckets:
-        target_found       -> "matched"       (face, high confidence)
-        target_found_hair  -> "matched_hair"  (hair only, medium confidence)
-        no_target          -> "no_match"
-        empty              -> "empty"
-        None               -> "failed"
-    """
+    """Target mode is FLAG-ONLY with two confidence tiers."""
     if result == "target_found":
         return ("matched", False)
     if result == "target_found_hair":
@@ -277,94 +230,66 @@ def _classify_target(result):
 
 def _print_person_result(result, bucket, is_delete):
     if result is True:
-        cprint("  RESULT: HUMAN CONFIRMED -> KEEP", C.BRIGHT_GREEN, bold=True)
+        cprint("RESULT: HUMAN CONFIRMED -> KEEP", C.BRIGHT_GREEN, bold=True)
     elif result is False:
-        cprint("  RESULT: NO HUMAN -> DELETE CANDIDATE",
-               C.BRIGHT_RED, bold=True)
+        cprint("RESULT: NO HUMAN -> DELETE CANDIDATE", C.BRIGHT_RED, bold=True)
     else:
-        cprint("  RESULT: Analysis failed -> KEEPING for safety",
-               C.YELLOW, bold=True)
+        cprint("RESULT: Analysis failed -> KEEPING for safety", C.YELLOW, bold=True)
 
 
 def _print_person_yolo_result(result, bucket, is_delete):
-    """
-    Print helper for mode 5 (YOLO-only person detection).
-
-    Nearly identical to _print_person_result but the success message
-    says "DETECTED" instead of "CONFIRMED" — there's no Qwen second
-    opinion in this mode, so it's honest about the evidence level.
-    """
+    """Print helper for mode 5 (YOLO-only person detection)."""
     if result is True:
-        cprint("  RESULT: HUMAN DETECTED (YOLO) -> KEEP",
-               C.BRIGHT_GREEN, bold=True)
+        cprint("RESULT: HUMAN DETECTED (YOLO) -> KEEP", C.BRIGHT_GREEN, bold=True)
     elif result is False:
-        cprint("  RESULT: NO HUMAN -> DELETE CANDIDATE",
-               C.BRIGHT_RED, bold=True)
+        cprint("RESULT: NO HUMAN -> DELETE CANDIDATE", C.BRIGHT_RED, bold=True)
     else:
-        cprint("  RESULT: Analysis failed -> KEEPING for safety",
-               C.YELLOW, bold=True)
+        cprint("RESULT: Analysis failed -> KEEPING for safety", C.YELLOW, bold=True)
 
 
 def _print_female_result(result, bucket, is_delete):
     if result == "female":
-        cprint("  RESULT: FEMALE CONFIRMED -> KEEP",
-               C.BRIGHT_GREEN, bold=True)
+        cprint("RESULT: FEMALE CONFIRMED -> KEEP", C.BRIGHT_GREEN, bold=True)
     elif result == "male":
-        cprint("  RESULT: MALE ONLY -> DELETE CANDIDATE",
-               C.BRIGHT_RED, bold=True)
+        cprint("RESULT: MALE ONLY -> DELETE CANDIDATE", C.BRIGHT_RED, bold=True)
     elif result == "empty":
-        cprint("  RESULT: NO PERSON -> DELETE CANDIDATE",
-               C.BRIGHT_RED, bold=True)
+        cprint("RESULT: NO PERSON -> DELETE CANDIDATE", C.BRIGHT_RED, bold=True)
     else:
-        cprint("  RESULT: Analysis failed / ambiguous -> KEEPING for safety",
-               C.YELLOW, bold=True)
+        cprint("RESULT: Analysis failed / ambiguous -> KEEPING for safety", C.YELLOW, bold=True)
 
 
 def _print_male_result(result, bucket, is_delete):
     if result == "male":
-        cprint("  RESULT: MALE CONFIRMED -> KEEP",
-               C.BRIGHT_GREEN, bold=True)
+        cprint("RESULT: MALE CONFIRMED -> KEEP", C.BRIGHT_GREEN, bold=True)
     elif result == "female":
-        cprint("  RESULT: FEMALE ONLY -> DELETE CANDIDATE",
-               C.BRIGHT_RED, bold=True)
+        cprint("RESULT: FEMALE ONLY -> DELETE CANDIDATE", C.BRIGHT_RED, bold=True)
     elif result == "empty":
-        cprint("  RESULT: NO PERSON -> DELETE CANDIDATE",
-               C.BRIGHT_RED, bold=True)
+        cprint("RESULT: NO PERSON -> DELETE CANDIDATE", C.BRIGHT_RED, bold=True)
     else:
-        cprint("  RESULT: Analysis failed / ambiguous -> KEEPING for safety",
-               C.YELLOW, bold=True)
+        cprint("RESULT: Analysis failed / ambiguous -> KEEPING for safety", C.YELLOW, bold=True)
 
 
 def _print_target_result(result, bucket, is_delete):
     if result == "target_found":
-        cprint("  RESULT: FACE MATCH -> FLAGGED (high confidence)",
-               C.BRIGHT_GREEN, bold=True)
+        cprint("RESULT: FACE MATCH -> FLAGGED (high confidence)", C.BRIGHT_GREEN, bold=True)
     elif result == "target_found_hair":
-        cprint("  RESULT: HAIR MATCH -> FLAGGED (verify by eye)",
-               C.BRIGHT_CYAN, bold=True)
+        cprint("RESULT: HAIR MATCH -> FLAGGED (verify by eye)", C.BRIGHT_CYAN, bold=True)
     elif result == "no_target":
-        cprint("  RESULT: No target match in this video.", C.CYAN)
+        cprint("RESULT: No target match in this video.", C.CYAN)
     elif result == "empty":
-        cprint("  RESULT: No person detected.", C.YELLOW)
+        cprint("RESULT: No person detected.", C.YELLOW)
     else:
-        cprint("  RESULT: Analysis failed.", C.YELLOW)
+        cprint("RESULT: Analysis failed.", C.YELLOW)
 
 
 # =============================================================================
 # Mode registry
 # =============================================================================
-# To add a new mode later, add one entry here. The flags control
-# menu behaviour and which preconditions are checked before running:
-#   needs_qwen     : mode requires LM Studio (modes 1-3)
-#   needs_target   : mode requires target reference photos (mode 4)
-#   needs_crop_dir : mode saves crops to logs/<crop_dir_slug>/run_*/ (modes 1, 5)
-#   crop_dir_slug  : subdirectory name under logs/ (used with needs_crop_dir)
 
 MODES = {
     "1": {
         "name": "Person detection",
-        "description": "Keep clips containing any human. Delete empty clips. "
-                       "Saves a crop of each confirmed human.",
+        "description": "Keep clips containing any human. Delete empty clips. Saves a crop of each confirmed human.",
         "pipeline_fn": check_video_person,
         "classify_fn": _classify_person,
         "print_result": _print_person_result,
@@ -395,9 +320,8 @@ MODES = {
         "needs_target": False,
     },
     "4": {
-        "name": "Target match (face + hair)",
-        "description": "Flag clips containing a specific person — by face "
-                       "(high conf) or hair (medium conf). Flag only.",
+        "name": "Known faces match (face + hair)",
+        "description": "Flag clips containing anyone in the known-faces database. Face match is high confidence; hair colour is the fallback. Flag only, never deletes.",
         "pipeline_fn": check_video_face_target,
         "classify_fn": _classify_target,
         "print_result": _print_target_result,
@@ -407,10 +331,7 @@ MODES = {
     },
     "5": {
         "name": "Person detection (YOLO only)",
-        "description": "Keep clips containing any human. No LM Studio "
-                       "required. Faster than mode 1 but subject to "
-                       "YOLO false positives. Saves a crop of each "
-                       "detected human.",
+        "description": "Keep clips containing any human. No LM Studio required. Faster than mode 1 but subject to YOLO false positives. Saves a crop of each detected human.",
         "pipeline_fn": check_video_person_yolo,
         "classify_fn": _classify_person,
         "print_result": _print_person_yolo_result,
@@ -424,7 +345,7 @@ MODES = {
 
 
 # =============================================================================
-# Folder memory (small text file under logs/last_folder/)
+# Folder memory
 # =============================================================================
 
 _LAST_FOLDER_DIR = LOGS_DIR / "last_folder"
@@ -462,52 +383,43 @@ def _show_menu():
         delete_str = "ON  (WILL DELETE — modes 1, 2, 3, 5 only)"
     else:
         delete_str = "OFF (dry run)"
-    cprint(f"  Delete mode : {delete_str}", delete_color, bold=True)
+    cprint(f"Delete mode : {delete_str}", delete_color, bold=True)
 
     if _lm_studio_ok is True:
-        cprint(f"  Qwen model  : {LM_STUDIO_MODEL} (available)", C.MAGENTA)
+        cprint(f"Qwen model  : {LM_STUDIO_MODEL} (available)", C.MAGENTA)
     elif _lm_studio_ok is False:
-        cprint(f"  Qwen model  : {LM_STUDIO_MODEL} (unavailable)", C.YELLOW)
+        cprint(f"Qwen model  : {LM_STUDIO_MODEL} (unavailable)", C.YELLOW)
     else:
-        cprint(f"  Qwen model  : {LM_STUDIO_MODEL}", C.DIM)
+        cprint(f"Qwen model  : {LM_STUDIO_MODEL}", C.DIM)
 
     yolo_status = "loaded" if _yolo_model_cache is not None else "not loaded"
-    cprint(f"  YOLO model  : "
-           f"{MODEL_PATH.name if MODEL_PATH else 'NOT FOUND'} "
-           f"({yolo_status})", C.BLUE)
+    cprint(f"YOLO model  : {MODEL_PATH.name if MODEL_PATH else 'NOT FOUND'} ({yolo_status})", C.BLUE)
     print()
 
-    cprint("  Modes:", C.BRIGHT_WHITE, bold=True)
+    cprint("Modes:", C.BRIGHT_WHITE, bold=True)
     for key, mode in MODES.items():
         cfg = mode["frame_config"]
-        cprint(f"  [{key}] {mode['name']}", C.WHITE)
-        cprint(f"        {mode['description']}", C.DIM)
-        cprint(f"        {cfg['width']}px, every {cfg['interval_seconds']}s, "
-               f"{cfg['min_frames']}-{cfg['max_frames']} frames", C.DIM)
+        cprint(f"[{key}] {mode['name']}", C.WHITE)
+        cprint(f"      {mode['description']}", C.DIM)
+        cprint(f"      {cfg['width']}px, every {cfg['interval_seconds']}s, {cfg['min_frames']}-{cfg['max_frames']} frames", C.DIM)
 
     print()
-    cprint("  [d] Toggle delete mode (does not affect mode 4 — flag-only)",
-           C.WHITE)
-    cprint("  [q] Quit", C.WHITE)
+    cprint("[d] Toggle delete mode (does not affect mode 4 — flag-only)", C.WHITE)
+    cprint("[q] Quit", C.WHITE)
     print()
 
     try:
-        return input("  Select: ").strip().lower()
+        return input("Select: ").strip().lower()
     except (EOFError, KeyboardInterrupt):
         return "q"
 
 
 def _prompt_folder():
-    """
-    Ask for a folder, offering the last-used one as a default.
-
-    Returns:
-        str: the chosen path, or None if the user wants to go back.
-    """
+    """Ask for a folder, offering the last-used one as a default."""
     default = _load_last_folder()
 
     while True:
-        prompt_text = "  Folder path"
+        prompt_text = "Folder path"
         if default:
             prompt_text += f" [{default}]"
         prompt_text += " (or 'q' to go back): "
@@ -521,12 +433,12 @@ def _prompt_folder():
 
         path = raw or default
         if not path:
-            cprint("  Enter a folder path, or 'q' to go back.", C.YELLOW)
+            cprint("Enter a folder path, or 'q' to go back.", C.YELLOW)
             continue
 
         p = Path(path)
         if not p.is_dir():
-            cprint(f"  ERROR: '{path}' is not a folder.", C.RED)
+            cprint(f"ERROR: '{path}' is not a folder.", C.RED)
             default = path
             continue
 
@@ -534,72 +446,12 @@ def _prompt_folder():
         return str(p)
 
 
-def _prompt_target_photos():
-    """
-    Prompt for target reference photos (mode 4 only).
-
-    Accepts a folder path, a single image file, or multiple image paths
-    separated by ';'.
-
-    Returns:
-        list[Path] of image files, or None if the user cancels.
-    """
-    print()
-    section_header("TARGET REFERENCE PHOTOS")
-    cprint("  Provide 3-7 clear photos of the target person.", C.WHITE)
-    cprint("  - Point to a FOLDER (all images inside are used), or", C.DIM)
-    cprint("  - A single image file, or", C.DIM)
-    cprint("  - Multiple image paths separated by ';'", C.DIM)
-    print()
-
-    try:
-        raw = input("  Target path (or 'q' to go back): ").strip()
-    except (EOFError, KeyboardInterrupt):
-        return None
-
-    if not raw or raw.lower() == "q":
-        return None
-
-    paths = []
-    for piece in raw.split(";"):
-        p = Path(piece.strip())
-        if p.is_dir():
-            for ext in IMAGE_EXTS:
-                paths.extend(p.glob(f"*{ext}"))
-                paths.extend(p.glob(f"*{ext.upper()}"))
-        elif p.is_file():
-            paths.append(p)
-        else:
-            cprint(f"  WARN: path not found: {p}", C.YELLOW)
-
-    paths = sorted(set(paths))
-    if not paths:
-        cprint("  ERROR: no image files found in the given path.", C.RED)
-        return None
-
-    return paths
-
-
 # =============================================================================
-# Context builders (one per mode family)
+# Context builders
 # =============================================================================
 
 def _build_crop_context(mode):
-    """
-    Build a context dict for modes that save crops but don't need target
-    reference photos (modes 1 and 5).
-
-    Creates a per-run directory under logs/<crop_dir_slug>/run_YYYYMMDD_HHMMSS/
-    and returns {"matches_dir": <path>} so the pipeline function can save
-    crops into it. Mirrors the per-run directory scheme mode 4 uses under
-    logs/matches/.
-
-    Args:
-        mode : mode dict from MODES (must have "crop_dir_slug")
-
-    Returns:
-        dict: context to splat as **kwargs into the pipeline function
-    """
+    """Build a context dict for modes that save crops but don't need target reference photos (modes 1 and 5)."""
     ts = datetime.now().strftime("%Y%m%d_%H%M%S")
     slug = mode.get("crop_dir_slug", "crops")
     matches_dir = LOGS_DIR / slug / f"run_{ts}"
@@ -608,132 +460,95 @@ def _build_crop_context(mode):
     return {"matches_dir": matches_dir}
 
 
-def _build_target_context(photo_paths):
-    """
-    Load target photos, build the averaged target embedding, and return
-    the context dict passed as **kwargs to check_video_face_target().
-
-    Also builds a hair signature (if HAIR_LOG_ENABLED) and initializes an
-    empty hair_log list for the pipeline to populate.
-
-    Args:
-        photo_paths : list of Path to reference photos
-
-    Returns:
-        dict on success, or None if the embedding could not be built.
-    """
-    from src.face import load_target_embedding
-
-    reference_app = _get_face_app_for_references()
-    footage_app = _get_face_app()
+def _build_target_context(photo_paths=None):
+    """Load the known-faces database and build the context dict."""
+    from services.face_db import database_hair_signatures, load_face_database
 
     print()
-    section_header("BUILDING TARGET EMBEDDING")
-    cprint(f"Loading {len(photo_paths)} reference photo(s)...", C.WHITE)
+    section_header("KNOWN FACES DATABASE")
 
     try:
-        target_emb, diag = load_target_embedding(
-            photo_paths, reference_app, verbose=True
-        )
-    except ValueError as e:
+        face_db = load_face_database(FACE_DB_PATH)
+    except RuntimeError as e:
         cprint(f"ERROR: {e}", C.BRIGHT_RED)
         return None
 
-    print()
-    cprint(f"Loaded {diag['loaded']} of {len(photo_paths)} photos", C.WHITE)
-    for path_str, sim, size in diag["per_photo"]:
-        flag = "  " if sim >= 0.5 else "! "
-        color = C.GREEN if sim >= 0.5 else C.YELLOW
-        cprint(f"  {flag}{Path(path_str).name:<30} sim={sim:.3f}  "
-               f"face={size}px", color)
+    people = face_db.get("people") or {}
+    if not people:
+        cprint("ERROR: the known-faces database is empty or missing.", C.BRIGHT_RED, bold=True)
+        cprint(f"Expected file: {FACE_DB_PATH}", C.YELLOW)
+        cprint("Add photos under targets/<person name>/ and then run 'Rebuild Face Database' (dashboard sidebar).", C.YELLOW)
+        return None
 
-    if diag["skipped"]:
-        cprint(f"\nSkipped {len(diag['skipped'])} photo(s):", C.YELLOW)
-        for path_str, reason in diag["skipped"]:
-            cprint(f"  - {Path(path_str).name}: {reason}", C.YELLOW)
+    cprint(f"Database      : {FACE_DB_PATH}", C.WHITE)
+    cprint(f"Known people  : {len(people)}", C.WHITE)
+    for name in sorted(people):
+        entry = people[name] or {}
+        samples = entry.get("samples", 0)
+        hair = "yes" if entry.get("hair_signature") else "no"
+        cprint(f"- {name:<24} samples={samples:<4} hair_sig={hair}", C.DIM)
+
+    skipped = face_db.get("skipped") or []
+    if skipped:
+        cprint(f"Skipped (no usable face in any photo): {', '.join(str(s) for s in skipped)}", C.YELLOW)
 
     print()
-    pairwise = diag["avg_pairwise"]
-    if pairwise >= 0.6:
-        cprint(f"Avg pairwise similarity: {pairwise:.3f}  (good)",
-               C.BRIGHT_GREEN, bold=True)
-    elif pairwise >= 0.4:
-        cprint(f"Avg pairwise similarity: {pairwise:.3f}  (marginal — "
-               f"photos vary a lot)", C.BRIGHT_YELLOW, bold=True)
+    face_detector = _get_face_detector()
+    if face_detector is None:
+        return None
+    arcface_model = _get_arcface_model()
+    if arcface_model is None:
+        return None
+
+    hair_signatures = database_hair_signatures(face_db)
+    hair_log = [] if HAIR_LOG_ENABLED else None
+    if hair_signatures:
+        cprint(f"Hair fallback  : {len(hair_signatures)} signature(s)", C.CYAN)
+        if hair_log is not None:
+            cprint("Hair stats will be written to hair_stats.csv after the batch.", C.DIM)
     else:
-        cprint(f"Avg pairwise similarity: {pairwise:.3f}  (WARNING — "
-               f"photos may be inconsistent)", C.BRIGHT_RED, bold=True)
-        cprint("  Consider replacing the low-similarity photos.",
-               C.YELLOW)
+        cprint("Hair fallback  : unavailable (no hair signatures in DB)", C.YELLOW)
 
-    # Per-run matches folder for visual verification of matches.
     ts = datetime.now().strftime("%Y%m%d_%H%M%S")
     matches_dir = LOGS_DIR / "matches" / f"run_{ts}"
     matches_dir.mkdir(parents=True, exist_ok=True)
     cprint(f"\nMatch crops will be saved to: {matches_dir}", C.CYAN)
 
-    # Hair signature (logging + secondary flag).
-    hair_signature = None
-    hair_log = None
-    if HAIR_LOG_ENABLED:
-        print()
-        cprint("Building hair color signature...", C.WHITE)
-        hair_signature = build_hair_signature(photo_paths, verbose=True)
-        if hair_signature is not None:
-            cprint(f"Hair signature: hue center "
-                   f"{hair_signature['hue_center']:.1f} "
-                   f"(from {hair_signature['samples']} photo(s))", C.CYAN)
-            hair_log = []
-            cprint("Hair stats will be written to hair_stats.csv after "
-                   "the batch.", C.DIM)
-        else:
-            cprint("Hair logging disabled for this run.", C.YELLOW)
-
     return {
-        "target_embedding": target_emb,
-        "face_app": footage_app,
-        "threshold": FACE_MATCH_THRESHOLD,
+        "face_db": face_db,
+        "face_detector": face_detector,
+        "arcface_model": arcface_model,
+        "threshold": KNOWN_FACE_THRESHOLD,
         "matches_dir": matches_dir,
-        "hair_signature": hair_signature,
+        "hair_signatures": hair_signatures,
         "hair_log": hair_log,
     }
 
 
 def _confirm_run(mode, folder):
-    """
-    Show a confirmation screen. Returns True if the user confirms.
-
-    Args:
-        mode   : mode dict from MODES
-        folder : footage folder path (str)
-
-    Returns:
-        bool
-    """
+    """Show a confirmation screen. Returns True if the user confirms."""
     videos = find_videos(Path(folder))
 
     print()
     section_header("CONFIRM RUN")
-    cprint(f"  Mode        : {mode['name']}", C.WHITE)
-    cprint(f"  Folder      : {folder}", C.WHITE)
-    cprint(f"  Videos found: {len(videos)}", C.WHITE)
+    cprint(f"Mode        : {mode['name']}", C.WHITE)
+    cprint(f"Folder      : {folder}", C.WHITE)
+    cprint(f"Videos found: {len(videos)}", C.WHITE)
 
     cfg = mode["frame_config"]
-    cprint(f"  Frame config: {cfg['width']}px, every {cfg['interval_seconds']}s, "
-           f"{cfg['min_frames']}-{cfg['max_frames']} frames", C.CYAN)
+    cprint(f"Frame config: {cfg['width']}px, every {cfg['interval_seconds']}s, {cfg['min_frames']}-{cfg['max_frames']} frames", C.CYAN)
 
     if mode["needs_target"]:
-        cprint("  Deletion    : DISABLED (mode 4 is flag-only)",
-               C.BRIGHT_GREEN, bold=True)
+        cprint("Deletion    : DISABLED (mode 4 is flag-only)", C.BRIGHT_GREEN, bold=True)
     else:
         delete_color = C.BRIGHT_RED if _delete_mode else C.BRIGHT_GREEN
         delete_str = "ON  (WILL DELETE)" if _delete_mode else "OFF (dry run)"
-        cprint(f"  Delete mode : {delete_str}", delete_color, bold=True)
+        cprint(f"Delete mode : {delete_str}", delete_color, bold=True)
 
     print()
 
     if not videos:
-        cprint("  No videos found. Press Enter to return to menu.", C.YELLOW)
+        cprint("No videos found. Press Enter to return to menu.", C.YELLOW)
         try:
             input()
         except (EOFError, KeyboardInterrupt):
@@ -741,36 +556,14 @@ def _confirm_run(mode, folder):
         return False
 
     try:
-        ans = input("  Proceed? [Y/n]: ").strip().lower()
+        ans = input("Proceed? [Y/n]: ").strip().lower()
     except (EOFError, KeyboardInterrupt):
         return False
     return ans in ("", "y", "yes")
 
 
 def _write_hair_csv(hair_log, matches_dir):
-    """
-    Write the hair stats CSV and print the top-N candidates.
-
-    The CSV has one row per person crop analyzed in Mode 4. Rows are
-    sorted by hair_frac descending so the most hair-similar crops are at
-    the top.
-
-    Columns:
-        video      — source video filename
-        frame      — frame index within the video
-        person     — person index within that frame (1-based)
-        face_px    — short-edge size of the detected face (0 if none)
-        face_score — ArcFace cosine similarity to the target
-                     (empty if no face was detected)
-        hair_hue   — dominant hue of this person's head region
-                     (empty if no colored hair pixels)
-        hair_frac  — fraction of head pixels matching the target's hue
-        matched    — True if this crop triggered a face match for this video
-
-    Args:
-        hair_log    : list of dicts from the pipeline
-        matches_dir : the run's match crops directory; CSV is written here
-    """
+    """Write the hair stats CSV and print the top-N candidates."""
     if not hair_log:
         return
 
@@ -783,11 +576,9 @@ def _write_hair_csv(hair_log, matches_dir):
     )
 
     columns = ["video", "frame", "person", "face_px", "face_score",
-               "hair_hue", "hair_frac", "matched"]
+               "identity", "hair_hue", "hair_frac", "matched", "match_type"]
 
     try:
-        # Use the csv module rather than hand-joining strings, so that any
-        # filename containing a comma is properly quoted/escaped.
         with open(csv_path, "w", encoding="utf-8", newline="") as f:
             writer = csv.writer(f)
             writer.writerow(columns)
@@ -795,7 +586,7 @@ def _write_hair_csv(hair_log, matches_dir):
                 writer.writerow([row[c] for c in columns])
         cprint(f"\n[+] Hair stats written to: {csv_path}", C.BRIGHT_CYAN)
     except Exception as e:
-        cprint(f"  WARN: could not write hair_stats.csv: {e}", C.YELLOW)
+        cprint(f"WARN: could not write hair_stats.csv: {e}", C.YELLOW)
         return
 
     if HAIR_LOG_TOP_N > 0:
@@ -803,21 +594,13 @@ def _write_hair_csv(hair_log, matches_dir):
         top = candidates[:HAIR_LOG_TOP_N]
         if top:
             print()
-            cprint(f"Top {len(top)} hair-similar candidates "
-                   f"(NOT face-matched):", C.BRIGHT_WHITE, bold=True)
-            cprint(f"  {'video':<14} {'frame':>5}  {'face_px':>7}  "
-                   f"{'hair_hue':>8}  {'hair_frac':>9}", C.DIM)
+            cprint(f"Top {len(top)} hair-similar candidates (NOT face-matched):", C.BRIGHT_WHITE, bold=True)
+            cprint(f"{'video':<14} {'frame':>5}  {'face_px':>7}  {'hair_hue':>8}  {'hair_frac':>9}", C.DIM)
             for r in top:
-                hue_str = (f"{r['hair_hue']:.1f}"
-                           if r["hair_hue"] != "" else "—")
-                face_str = (f"{r['face_score']:.3f}"
-                            if r["face_score"] != "" else "—")
-                cprint(f"  {r['video']:<14} {r['frame']:>5}  "
-                       f"{r['face_px']:>3}px/{face_str:<5}  "
-                       f"{hue_str:>8}  {r['hair_frac']:>9.3f}",
-                       C.CYAN)
-            cprint("  Sort the CSV by hair_frac in Excel for the full list.",
-                   C.DIM)
+                hue_str = (f"{r['hair_hue']:.1f}" if r["hair_hue"] != "" else "—")
+                face_str = (f"{r['face_score']:.3f}" if r["face_score"] != "" else "—")
+                cprint(f"{r['video']:<14} {r['frame']:>5}  {r['face_px']:>3}px/{face_str:<5}  {hue_str:>8}  {r['hair_frac']:>9.3f}", C.CYAN)
+            cprint("Sort the CSV by hair_frac in Excel for the full list.", C.DIM)
 
 
 # =============================================================================
@@ -825,21 +608,7 @@ def _write_hair_csv(hair_log, matches_dir):
 # =============================================================================
 
 def _run_batch(folder, yolo_model, mode, context=None):
-    """
-    Shared batch loop used by every mode.
-
-    `context` carries the extra kwargs the pipeline function needs:
-      - Modes 1, 5: {"matches_dir": <path>} (for saving person crops)
-      - Modes 4:    {"target_embedding", "face_app", "threshold",
-                     "matches_dir", "hair_signature", "hair_log"}
-      - Modes 2, 3: None / empty dict
-
-    Args:
-        folder     : footage folder path
-        yolo_model : loaded YOLO model
-        mode       : mode dict from MODES
-        context    : dict of kwargs for the pipeline function
-    """
+    """Shared batch loop used by every mode."""
     context = context or {}
 
     videos = find_videos(Path(folder))
@@ -851,23 +620,19 @@ def _run_batch(folder, yolo_model, mode, context=None):
     buckets = {}
 
     cfg = mode["frame_config"]
-    
-    # Determine the mode key (e.g., "1", "5") for the JSON summary
     mode_key = next((k for k, v in MODES.items() if v is mode), mode.get("name", "?"))
 
     print()
-    cprint(f"Found {len(videos)} video(s) in {folder}",
-           C.BRIGHT_WHITE, bold=True)
+    cprint(f"Found {len(videos)} video(s) in {folder}", C.BRIGHT_WHITE, bold=True)
     cprint(f"Mode          : {mode['name']}", C.MAGENTA)
-    cprint(f"YOLO model    : {MODEL_PATH.name} (conf >= {YOLO_CONF_THRESHOLD})",
-           C.BLUE)
-    cprint(f"Frame config  : {cfg['width']}px, every {cfg['interval_seconds']}s, "
-           f"{cfg['min_frames']}-{cfg['max_frames']} frames", C.CYAN)
+    cprint(f"YOLO model    : {MODEL_PATH.name} (conf >= {YOLO_CONF_THRESHOLD})", C.BLUE)
+    cprint(f"Frame config  : {cfg['width']}px, every {cfg['interval_seconds']}s, {cfg['min_frames']}-{cfg['max_frames']} frames", C.CYAN)
 
     if mode["needs_target"]:
-        cprint(f"Target thresh : {context.get('threshold', '?')}", C.CYAN)
-        cprint("Delete mode   : DISABLED (flag-only mode)",
-               C.BRIGHT_GREEN, bold=True)
+        known_people = len(((context or {}).get("face_db") or {}).get("people") or {})
+        cprint(f"Known faces   : {known_people} person(s) in DB", C.CYAN)
+        cprint(f"Face threshold: {context.get('threshold', '?')}", C.CYAN)
+        cprint("Delete mode   : DISABLED (flag-only mode)", C.BRIGHT_GREEN, bold=True)
     else:
         delete_color = C.BRIGHT_RED if _delete_mode else C.BRIGHT_GREEN
         delete_str = "ON (will delete)" if _delete_mode else "OFF (dry run)"
@@ -891,13 +656,13 @@ def _run_batch(folder, yolo_model, mode, context=None):
         if is_delete and _delete_mode:
             try:
                 os.remove(video)
-                cprint(f"  ACTION: Deleted '{video.name}'", C.BRIGHT_RED)
+                cprint(f"ACTION: Deleted '{video.name}'", C.BRIGHT_RED)
                 buckets.setdefault(bucket, []).append(video.name)
             except Exception as e:
-                cprint(f"  ERROR deleting: {e}", C.RED)
+                cprint(f"ERROR deleting: {e}", C.RED)
                 buckets.setdefault("failed", []).append(video.name)
         elif is_delete:
-            cprint("  ACTION: Would delete (dry run)", C.YELLOW)
+            cprint("ACTION: Would delete (dry run)", C.YELLOW)
             buckets.setdefault(bucket, []).append(video.name)
         else:
             buckets.setdefault(bucket, []).append(video.name)
@@ -910,7 +675,7 @@ def _run_batch(folder, yolo_model, mode, context=None):
     summary = {
         "started_at": pipeline_start_iso,
         "ended_at": datetime.now().isoformat(),
-        "mode": mode_key, # Save just the key (e.g., "5") instead of the name
+        "mode": mode_key,
         "folder": folder,
         "delete_mode": (_delete_mode if not mode["needs_target"] else False),
         "qwen_model": LM_STUDIO_MODEL,
@@ -941,8 +706,6 @@ def _run_batch(folder, yolo_model, mode, context=None):
             "hair_matches_found": stats.hair_matches_found,
             "matches_dir": str(context.get("matches_dir", "")),
         }
-        # Also expose crops.matches_dir so the app.py-side reader has a
-        # single canonical key to look for, matching modes 1 and 5.
         summary["crops"] = {
             "matches_dir": str(context.get("matches_dir", "")),
         }
@@ -951,7 +714,6 @@ def _run_batch(folder, yolo_model, mode, context=None):
             "matches_dir": str(context.get("matches_dir", "")),
         }
 
-    # Write hair stats CSV (Mode 4 only, if hair logging is active).
     if mode["needs_target"]:
         _write_hair_csv(context.get("hair_log"), context.get("matches_dir"))
 
@@ -985,22 +747,20 @@ def _print_summary(buckets, total, elapsed):
             label = name.replace("_", " ").title() + suffix
         else:
             color, label = C.WHITE, name
-        cprint(f"  {label:<34}: {len(items)}", color)
+        cprint(f"{label:<34}: {len(items)}", color)
 
     for name, items in sorted(buckets.items()):
         if not items:
             continue
         header = name.replace("_", " ").upper()
         if name == "matched":
-            cprint(f"\nFACE MATCHED (high confidence):", C.BRIGHT_GREEN,
-                   bold=True)
+            cprint(f"\nFACE MATCHED (high confidence):", C.BRIGHT_GREEN, bold=True)
         elif name == "matched_hair":
-            cprint(f"\nHAIR MATCHED (verify by eye):", C.BRIGHT_CYAN,
-                   bold=True)
+            cprint(f"\nHAIR MATCHED (verify by eye):", C.BRIGHT_CYAN, bold=True)
         else:
             cprint(f"\n{header}:", C.WHITE, bold=True)
         for fn in items:
-            cprint(f"  - {fn}", C.DIM)
+            cprint(f"- {fn}", C.DIM)
 
     print()
     cprint(f"Total wall-clock time   : {elapsed:.2f}s", C.BRIGHT_WHITE, bold=True)
@@ -1021,14 +781,10 @@ def main():
 
     if MODEL_PATH is None:
         cprint("ERROR: Could not find the YOLO model file.", C.BRIGHT_RED, bold=True)
-        cprint(f"  Looked for: {_PROJECT_ROOT}/yolov8n.pt", C.YELLOW)
-        cprint(f"  Also tried: {_PROJECT_ROOT}/models/yolov8n.pt", C.YELLOW)
+        cprint(f"Looked for: {_PROJECT_ROOT}/yolov8n.pt", C.YELLOW)
+        cprint(f"Also tried: {_PROJECT_ROOT}/models/yolov8n.pt", C.YELLOW)
         close_logging()
         sys.exit(1)
-
-    # Nothing heavy is loaded at startup. YOLO loads on the first mode
-    # selection; LM Studio is checked only for modes that need Qwen;
-    # InsightFace loads only in Mode 4. The menu appears instantly.
 
     try:
         while True:
@@ -1042,44 +798,31 @@ def main():
                 continue
 
             if choice not in MODES:
-                cprint(f"  Unknown choice '{choice}'.", C.YELLOW)
+                cprint(f"Unknown choice '{choice}'.", C.YELLOW)
                 continue
 
             mode = MODES[choice]
 
-            # Step 1 — LM Studio check (only if the mode needs it).
-            # Fail-fast here means we don't load YOLO for a mode that
-            # cannot run anyway. Modes 4 and 5 skip this entirely.
             if mode["needs_qwen"] and not _ensure_lm_studio():
                 cprint("", C.RESET)
-                cprint("  ERROR: This mode requires LM Studio, which is "
-                       "not reachable.", C.BRIGHT_RED, bold=True)
-                cprint("  Start the server in LM Studio's Local Server tab "
-                       "and try again.", C.YELLOW)
+                cprint("ERROR: This mode requires LM Studio, which is not reachable.", C.BRIGHT_RED, bold=True)
+                cprint("Start the server in LM Studio's Local Server tab and try again.", C.YELLOW)
                 cprint("", C.RESET)
                 continue
 
-            # Step 2 — Load YOLO (lazy, cached). Every mode needs it.
             yolo_model = _get_yolo_model()
             if yolo_model is None:
-                cprint("  ERROR: YOLO model is not available.", C.BRIGHT_RED)
+                cprint("ERROR: YOLO model is not available.", C.BRIGHT_RED)
                 continue
 
-            # Step 3 — Build mode-specific context.
-            # Mode 4 needs target photos; modes 1 and 5 need only a crop
-            # directory. Modes 2 and 3 need no context at all.
             context = None
             if mode["needs_target"]:
-                photos = _prompt_target_photos()
-                if photos is None:
-                    continue
-                context = _build_target_context(photos)
+                context = _build_target_context()
                 if context is None:
                     continue
             elif mode.get("needs_crop_dir"):
                 context = _build_crop_context(mode)
 
-            # Step 4 — Folder prompt.
             folder = _prompt_folder()
             if folder is None:
                 continue

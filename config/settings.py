@@ -248,19 +248,18 @@ MIN_FACE_SIZE_PX = 25
 # =============================================================================
 # HAIR COLOR MATCHING (MODE 4, SECONDARY FLAG + CSV LOGGING)
 # =============================================================================
-# Two features live in this section. Only the first one is currently
-# active in this deployment:
+# Two features live in this section. Both are ACTIVE:
 #
-#   1. CSV logging (ACTIVE): every person crop gets a row in
-#      hair_stats.csv recording its hair hue and how much of its head
-#      region matches the target's hair color. No decision is made.
+#   1. CSV logging: every person crop gets a row in hair_stats.csv
+#      recording its hair hue and how much of its head region matches the
+#      closest known hair signature. No decision is made from the CSV.
 #
-#   2. Video-level flag (DISABLED — see HAIR_MATCH_THRESHOLD below): if
-#      enough frames contain a person whose hair matches the target, the
-#      video is placed in the "hair matched" bucket. This is a SEPARATE
-#      bucket from face matches. The code path exists in
-#      src/pipeline.check_video_face_target but is unreachable while
-#      HAIR_MATCH_THRESHOLD > 1.0.
+#   2. Tier-2 fallback flag: when the known-face tier does NOT match (no
+#      face visible, or an unknown face), the crop's hair is compared
+#      against every hair signature stored in logs/faces_db.pkl. If enough
+#      frames in a video exceed HAIR_MATCH_THRESHOLD, the video is placed
+#      in the "target_found_hair" bucket. This is a SEPARATE, lower-
+#      confidence bucket from face matches.
 #
 # Both features run only in Mode 4. Both are flag-only; nothing is ever
 # deleted based on hair.
@@ -306,20 +305,50 @@ HAIR_LOG_TOP_N = 10
 # Minimum fraction of head pixels that must fall within the target's hue
 # band for a single crop to count as a hair match.
 #
-# hair_match_score() returns `fraction` as a ratio in [0.0, 1.0]. Any
-# value > 1.0 therefore disables the flag tier entirely — the check
-# `hair_frac >= HAIR_MATCH_THRESHOLD` can never be True.
+# hair_match_score() returns `fraction` as a ratio in [0.0, 1.0]: the share
+# of qualifying head pixels that fall inside a known person's hue band.
+# The value below keeps Tier 2 reachable. Any value > 1.0 disables the tier
+# entirely (the check `hair_frac >= HAIR_MATCH_THRESHOLD` can never be True).
 #
-# NOTE: the current value (1.01) DISABLES the hair-flag tier by design.
-# The threshold was originally tuned around 0.95 ("at least 95% of
-# qualifying head pixels match the target hue"). It sits above 1.0 in
-# this deployment because the temporal-vote signal alone produced too
-# many false positives. CSV logging is unaffected. Lower to 0.95 (or
-# whatever value you prefer) to re-enable the "hair matched" bucket.
-HAIR_MATCH_THRESHOLD = 1.01
+# TUNING: 0.95 is the historical value. Tighten toward 0.99 or loosen toward
+# 0.80 after reviewing hair_stats.csv (`hair_frac` column). Because hair is
+# now only consulted when the face tier fails, a miss can no longer hide a
+# good face match — but a false positive promotes a stranger, so stay strict.
+HAIR_MATCH_THRESHOLD = 0.95
 
 # Temporal voting: require this many distinct frames with a hair match
 # before the entire video is placed in the "hair matched" bucket.
 # Suppresses single-frame noise (a blurry frame, a coincidental background).
-# Has no effect while HAIR_MATCH_THRESHOLD is above 1.0.
 HAIR_MATCH_MIN_FRAMES = 2
+
+
+# =============================================================================
+# NVR PLAYBACK (RECORDED CLIP DOWNLOADS)
+# =============================================================================
+# Downloaded .dav files and converted .mp4 files are kept here, separate from
+# live alert images and batch-run evidence. The directory is created on import
+# so the playback service can write to it without extra setup.
+PLAYBACK_DIR = LOGS_DIR / "playback"
+PLAYBACK_DIR.mkdir(parents=True, exist_ok=True)
+
+# =============================================================================
+# KNOWN FACES DATABASE
+# =============================================================================
+# YOLOv8-Face performs detection only; InsightFace ArcFace performs the
+# embedding. Weights must be supplied locally; there is no silent download.
+FACE_YOLO_MODEL_NAME = "yolov8l-face.pt" # Default
+FACE_YOLO_MODELS = ["yolov8n-face.pt", "yolov8m-face.pt", "yolov8l-face.pt"]
+FACE_YOLO_CONF_THRESHOLD = 0.35
+FACE_DB_PATH = LOGS_DIR / "faces_db.pkl"
+KNOWN_FACE_THRESHOLD = 0.45
+FACE_EMBEDDING_SIZE = 112
+
+_FACE_MODEL_CANDIDATES = [
+    PROJECT_ROOT / FACE_YOLO_MODEL_NAME,
+    MODELS_DIR / FACE_YOLO_MODEL_NAME,
+    PROJECT_ROOT.parent / "models" / FACE_YOLO_MODEL_NAME,
+]
+FACE_YOLO_MODEL_PATH = next(
+    (candidate for candidate in _FACE_MODEL_CANDIDATES if candidate.exists()),
+    None,
+)

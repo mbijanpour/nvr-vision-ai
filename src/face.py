@@ -17,6 +17,9 @@ so face recognition does not compete for VRAM.
 ================================================================================
 """
 
+import threading
+
+import cv2
 import numpy as np
 from pathlib import Path
 from PIL import Image
@@ -24,10 +27,19 @@ from PIL import Image
 from config.settings import (
     FACE_DETECTION_THRESHOLD,
     FACE_DET_SIZE,
+    FACE_EMBEDDING_SIZE,
+    FACE_YOLO_CONF_THRESHOLD,
+    FACE_YOLO_MODEL_NAME,
+    FACE_YOLO_MODEL_PATH,
+    KNOWN_FACE_THRESHOLD,
     MIN_FACE_SIZE_PX,
     SCALE_THRESHOLD_FULL_PX,
     SCALE_THRESHOLD_RELIEF,
 )
+
+_FACE_INFERENCE_LOCK = threading.Lock()
+_FACE_DETECTOR_CACHE = None
+_ARCFACE_CACHE = None
 
 
 def load_face_model(face_thresh=FACE_DETECTION_THRESHOLD,
@@ -263,3 +275,130 @@ def match_person(person_crop_bgr, target_embedding, face_app, base_threshold):
             best_size = size
 
     return (False, None, best_score, best_size)
+
+
+# =============================================================================
+# KNOWN-FACES DATABASE PRIMITIVES
+# =============================================================================
+
+def load_face_detector(model_path=None):
+    """Load the YOLOv8-Face detector. Missing local weights are a hard error."""
+    resolved = Path(model_path) if model_path else FACE_YOLO_MODEL_PATH
+    if resolved is None or not Path(resolved).exists():
+        raise RuntimeError(
+            f"YOLOv8-Face weights not found: {FACE_YOLO_MODEL_PATH or FACE_YOLO_MODEL_NAME}. "
+            "Place yolov8n-face.pt in the project models/ directory."
+        )
+    from ultralytics import YOLO
+    return YOLO(str(resolved))
+
+
+def load_arcface_model(det_size=(320, 320)):
+    """Load InsightFace and return only the ArcFace recognition module."""
+    from insightface.app import FaceAnalysis
+    app = FaceAnalysis(name="buffalo_l", providers=["CPUExecutionProvider"])
+    app.prepare(ctx_id=0, det_size=det_size)
+    return app.models["recognition"]
+
+
+def _face_embedding(arcface_model, face_crop_bgr):
+    """Embed a bbox-cropped face using ArcFace only (no second face detector)."""
+    if face_crop_bgr is None or face_crop_bgr.size == 0:
+        return None
+    aligned = cv2.resize(face_crop_bgr, (FACE_EMBEDDING_SIZE, FACE_EMBEDDING_SIZE))
+    if hasattr(arcface_model, "get_feat"):
+        embedding = arcface_model.get_feat(aligned)
+    elif hasattr(arcface_model, "get"):
+        embedding = arcface_model.get(aligned)
+    else:
+        raise RuntimeError("The ArcFace model does not expose get_feat().")
+    if embedding is None:
+        return None
+    vector = np.asarray(embedding, dtype=np.float32).ravel()
+    norm = np.linalg.norm(vector)
+    return vector / norm if norm > 0 else None
+
+
+def _largest_face_box(face_detector, person_crop_bgr):
+    """Return (largest bbox, short-edge px) from a YOLO-Face inference pass."""
+    with _FACE_INFERENCE_LOCK:
+        results = face_detector(
+            person_crop_bgr,
+            conf=FACE_YOLO_CONF_THRESHOLD,
+            verbose=False,
+        )[0]
+    boxes = results.boxes
+    if boxes is None or len(boxes) == 0:
+        return None, 0
+    xyxy = boxes.xyxy.cpu().numpy()
+    best = None
+    best_area = -1.0
+    for box in xyxy:
+        x1, y1, x2, y2 = [float(v) for v in box[:4]]
+        area = max(0.0, x2 - x1) * max(0.0, y2 - y1)
+        if area > best_area:
+            best_area = area
+            best = (x1, y1, x2, y2)
+    if best is None:
+        return None, 0
+    return best, int(min(best[2] - best[0], best[3] - best[1]))
+
+
+def match_known_face(person_crop_bgr, face_db,
+                     face_detector=None, arcface_model=None,
+                     base_threshold=KNOWN_FACE_THRESHOLD):
+    """
+    Match a person crop against every known person in the face database.
+
+    Returns:
+        (name, best_score, face_size_px)
+        name is "Unknown" when no face is detected or the best score is below
+        the threshold.
+    """
+    global _FACE_DETECTOR_CACHE, _ARCFACE_CACHE
+
+    if person_crop_bgr is None or person_crop_bgr.size == 0:
+        return ("Unknown", 0.0, 0)
+
+    if face_detector is None:
+        if _FACE_DETECTOR_CACHE is None:
+            _FACE_DETECTOR_CACHE = load_face_detector()
+        face_detector = _FACE_DETECTOR_CACHE
+    if arcface_model is None:
+        if _ARCFACE_CACHE is None:
+            _ARCFACE_CACHE = load_arcface_model()
+        arcface_model = _ARCFACE_CACHE
+
+    bbox, face_size = _largest_face_box(face_detector, person_crop_bgr)
+    if bbox is None or face_size <= 0:
+        return ("Unknown", 0.0, 0)
+
+    h, w = person_crop_bgr.shape[:2]
+    x1, y1, x2, y2 = bbox
+    x1 = max(0, min(w - 1, int(x1)))
+    y1 = max(0, min(h - 1, int(y1)))
+    x2 = max(x1 + 1, min(w, int(x2)))
+    y2 = max(y1 + 1, min(h, int(y2)))
+    crop = person_crop_bgr[y1:y2, x1:x2]
+
+    with _FACE_INFERENCE_LOCK:
+        embedding = _face_embedding(arcface_model, crop)
+    if embedding is None:
+        return ("Unknown", 0.0, face_size)
+
+    people = (face_db or {}).get("people", {})
+    best_name = "Unknown"
+    best_score = -1.0
+    for name, entry in people.items():
+        stored = np.asarray(entry.get("embedding", []), dtype=np.float32).ravel()
+        if stored.size == 0:
+            continue
+        score = cosine_similarity(embedding, stored)
+        if score > best_score:
+            best_score = score
+            best_name = str(name)
+
+    best_score = max(0.0, float(best_score))
+    if best_name != "Unknown" and best_score >= float(base_threshold):
+        return (best_name, best_score, face_size)
+    return ("Unknown", best_score, face_size)

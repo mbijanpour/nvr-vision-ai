@@ -16,15 +16,24 @@ from requests.auth import HTTPDigestAuth
 from datetime import datetime
 import io
 import argparse
+import numpy as np
 from PIL import Image, ImageDraw
 
 from dotenv import load_dotenv
 load_dotenv()
 
-from config.settings import MODEL_PATH, YOLO_CONF_THRESHOLD, LOGS_DIR
+from config.settings import (
+    MODEL_PATH,
+    YOLO_CONF_THRESHOLD,
+    LOGS_DIR,
+    FACE_DB_PATH,
+    KNOWN_FACE_THRESHOLD,
+)
 from src.banner import C, cprint, print_banner
 from src.detectors.person import yolo_detect_person
+from src.face import load_arcface_model, load_face_detector, match_known_face
 from src.vlm import qwen_confirm_person
+from services.face_db import load_face_database
 from ultralytics import YOLO
 
 # =============================================================================
@@ -70,8 +79,44 @@ def get_snapshot(nvr_ip, channel):
     except Exception:
         return None
 
-def process_motion_event(nvr_ip, channel, yolo_model, cleanup_live=True):
-    """Processes a single motion event (runs in a thread)."""
+def _crop_best_person(pil_image, best_box, pad_top_pct=0.10):
+    """
+    Crop the highest-confidence person box from a PIL frame.
+
+    A little padding above the head is included so a face sitting near the
+    top edge of the YOLO box is not clipped before the face detector runs.
+
+    Returns:
+        numpy BGR crop, or None if the box is degenerate.
+    """
+    width, height = pil_image.size
+    x1, y1, x2, y2 = [float(v) for v in best_box[:4]]
+    box_h = max(1.0, y2 - y1)
+
+    x1 = int(max(0, x1))
+    y1 = int(max(0, y1 - box_h * pad_top_pct))
+    x2 = int(min(width, x2))
+    y2 = int(min(height, y2))
+
+    if x2 - x1 < 2 or y2 - y1 < 2:
+        return None
+
+    crop_rgb = np.array(pil_image.crop((x1, y1, x2, y2)))
+    return crop_rgb[:, :, ::-1].copy()
+
+
+def process_motion_event(nvr_ip, channel, yolo_model, face_db=None,
+                         face_detector=None, arcface_model=None,
+                         cleanup_live=True):
+    """
+    Processes a single motion event (runs in a thread).
+
+    Identity hierarchy:
+      1. KNOWN face  -> save KNOWN_<name>_<timestamp>.jpg and skip Qwen
+                        entirely (the identity is already confirmed).
+      2. UNKNOWN / no face -> run the Qwen VLM; if it confirms a person,
+                        save UNKNOWN_<timestamp>.jpg.
+    """
     cam_key = f"{nvr_ip}_Ch{channel}"
     
     # 1. DEDUPLICATION: If this camera is already being processed, skip it.
@@ -90,23 +135,57 @@ def process_motion_event(nvr_ip, channel, yolo_model, cleanup_live=True):
         jpeg_bytes = get_snapshot(nvr_ip, channel)
         if not jpeg_bytes:
             return
-            
-        pil_image = Image.open(io.BytesIO(jpeg_bytes)).convert("RGB")
+
+        try:
+            pil_image = Image.open(io.BytesIO(jpeg_bytes)).convert("RGB")
+        except Exception as e:
+            cprint(f"    [{nvr_ip} Ch{channel}] Snapshot decode error: {e}", C.RED)
+            return
         
         # 4. Run YOLO
         t0 = time.perf_counter()
         person_found, conf, _, best_box = yolo_detect_person(pil_image, yolo_model)
         yolo_time = (time.perf_counter() - t0) * 1000
-        
-        # --- SAVE LIVE INSPECTION FRAME ---
+
+        # 5. Tier 1: known-face match on the best person crop.
+        matched_name = "Unknown"
+        face_score = 0.0
+        face_size = 0
+
+        if person_found and best_box is not None:
+            crop_bgr = _crop_best_person(pil_image, best_box)
+            if crop_bgr is not None:
+                try:
+                    matched_name, face_score, face_size = match_known_face(
+                        crop_bgr,
+                        face_db or {"people": {}},
+                        face_detector,
+                        arcface_model,
+                        KNOWN_FACE_THRESHOLD,
+                    )
+                except Exception as e:
+                    cprint(f"    [{nvr_ip} Ch{channel}] Face match error: {e}",
+                           C.YELLOW)
+                    matched_name, face_score, face_size = "Unknown", 0.0, 0
+
+        # --- SAVE LIVE INSPECTION FRAME (labelled with identity) ---
         try:
             draw_img = pil_image.copy()
             draw = ImageDraw.Draw(draw_img)
             
             if person_found and best_box is not None:
                 x1, y1, x2, y2 = map(int, best_box)
-                draw.rectangle([x1, y1, x2, y2], outline="#22c55e", width=4)
-                draw.text((x1 + 5, max(0, y1 - 15)), f"Person {conf:.2f}", fill="#22c55e")
+                if matched_name != "Unknown":
+                    label = f"{matched_name} {face_score:.2f}"
+                    color = "#22c55e"
+                elif face_size > 0:
+                    label = f"Unknown {face_score:.2f}"
+                    color = "#ef4444"
+                else:
+                    label = f"Person {conf:.2f}"
+                    color = "#f59e0b"
+                draw.rectangle([x1, y1, x2, y2], outline=color, width=4)
+                draw.text((x1 + 5, max(0, y1 - 15)), label, fill=color)
             else:
                 draw.text((20, 20), "YOLO: No Person", fill="#ef4444")
                 
@@ -118,20 +197,49 @@ def process_motion_event(nvr_ip, channel, yolo_model, cleanup_live=True):
             # ONLY CLEAN UP IF ENABLED
             if cleanup_live:
                 for old_frame in LIVE_FRAMES_DIR.glob("frame_*.jpg"):
-                    if timestamp - old_frame.stat().st_mtime > 10:
-                        try: old_frame.unlink()
-                        except Exception: pass
-        except Exception:
-            pass 
+                    try:
+                        if timestamp - old_frame.stat().st_mtime > 10:
+                            old_frame.unlink()
+                    except Exception:
+                        pass
+        except Exception as e:
+            cprint(f"    [{nvr_ip} Ch{channel}] Live frame save failed: {e}",
+                   C.DIM)
         # ----------------------------------
 
         if not person_found:
             cprint(f"    [{nvr_ip} Ch{channel}] Motion ignored (YOLO: no person, {yolo_time:.0f}ms)", C.DIM)
             return
-            
-        cprint(f"    [{nvr_ip} Ch{channel}] YOLO found a person (conf {conf:.2f}) -> Running Qwen...", C.BRIGHT_YELLOW)
+
+        ALERTS_DIR.mkdir(parents=True, exist_ok=True)
+        alert_ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+
+        # 6. KNOWN FACE: alert immediately, never call Qwen.
+        if matched_name != "Unknown":
+            safe_name = "".join(
+                char if char.isalnum() or char in "-_" else "_"
+                for char in matched_name
+            ).strip("_") or "person"
+            filename = (ALERTS_DIR /
+                        f"KNOWN_{safe_name}_{nvr_ip}_Ch{channel:02d}_{alert_ts}.jpg")
+            try:
+                pil_image.save(filename, quality=90)
+                last_alert_time[cam_key] = now
+                cprint(f"    [{nvr_ip} Ch{channel}] KNOWN FACE: {matched_name} "
+                       f"(sim {face_score:.3f}, face {face_size}px) "
+                       f"-> Qwen skipped", C.BRIGHT_GREEN, bold=True)
+                cprint(f"    [!] ALERT SAVED: {filename.name}",
+                       C.BRIGHT_GREEN, bold=True)
+            except Exception as e:
+                cprint(f"    [{nvr_ip} Ch{channel}] Could not save KNOWN alert: "
+                       f"{e}", C.RED)
+            return
+
+        cprint(f"    [{nvr_ip} Ch{channel}] Person detected (conf {conf:.2f}, "
+               f"face {face_size}px, best sim {face_score:.2f}) -> Running Qwen...",
+               C.BRIGHT_YELLOW)
         
-        # 5. Run Qwen
+        # 7. Run Qwen for the unknown path
         is_confirmed = True
         if USE_QWEN:
             result, qwen_time = qwen_confirm_person(jpeg_bytes)
@@ -144,14 +252,16 @@ def process_motion_event(nvr_ip, channel, yolo_model, cleanup_live=True):
             else:
                 cprint(f"    [{nvr_ip} Ch{channel}] Qwen CONFIRMED YES ({qwen_time:.2f}s)", C.BRIGHT_GREEN)
         
-        # 6. Save the alert
+        # 8. Save the UNKNOWN alert
         if is_confirmed:
-            last_alert_time[cam_key] = now
-            ALERTS_DIR.mkdir(parents=True, exist_ok=True)
-            timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-            filename = ALERTS_DIR / f"NVR_{nvr_ip}_Ch{channel:02d}_{timestamp}.jpg"
-            pil_image.save(filename, quality=90)
-            cprint(f"    [!] ALERT SAVED: {filename.name}", C.BRIGHT_RED, bold=True)
+            filename = ALERTS_DIR / f"UNKNOWN_{nvr_ip}_Ch{channel:02d}_{alert_ts}.jpg"
+            try:
+                pil_image.save(filename, quality=90)
+                last_alert_time[cam_key] = now
+                cprint(f"    [!] ALERT SAVED: {filename.name}", C.BRIGHT_RED, bold=True)
+            except Exception as e:
+                cprint(f"    [{nvr_ip} Ch{channel}] Could not save UNKNOWN alert: "
+                       f"{e}", C.RED)
             
     except Exception as e:
         cprint(f"[-] Error processing {cam_key}: {e}", C.RED)
@@ -159,14 +269,18 @@ def process_motion_event(nvr_ip, channel, yolo_model, cleanup_live=True):
         with active_cameras_lock:
             active_cameras.discard(cam_key)
 
-def ai_manager(yolo_model, cleanup_live=True):
+def ai_manager(yolo_model, face_db=None, face_detector=None,
+               arcface_model=None, cleanup_live=True):
     cprint(f"[+] AI Manager started. Using {NUM_WORKERS} concurrent worker threads.", C.CYAN)
     
     with ThreadPoolExecutor(max_workers=NUM_WORKERS) as executor:
         while True:
             try:
                 nvr_ip, channel = motion_queue.get(timeout=1)
-                executor.submit(process_motion_event, nvr_ip, channel, yolo_model, cleanup_live)
+                executor.submit(
+                    process_motion_event, nvr_ip, channel, yolo_model,
+                    face_db, face_detector, arcface_model, cleanup_live,
+                )
                 motion_queue.task_done()
             except queue.Empty:
                 continue
@@ -224,8 +338,42 @@ if __name__ == "__main__":
         
     cprint("Loading YOLO model...", C.BLUE)
     yolo_model = YOLO(str(MODEL_PATH))
-    
-    manager_thread = threading.Thread(target=ai_manager, args=(yolo_model, not args.no_clean), daemon=True)
+
+    # ---------------------------------------------------------------------
+    # Known-faces database + face models are loaded ONCE for the process.
+    # If anything is missing we degrade gracefully to Qwen-only alerts
+    # instead of killing the motion service.
+    # ---------------------------------------------------------------------
+    face_db = {"people": {}}
+    face_detector = None
+    arcface_model = None
+
+    try:
+        loaded_db = load_face_database(FACE_DB_PATH)
+        people = loaded_db.get("people") or {}
+        if not people:
+            cprint(f"[!] Face database empty or missing ({FACE_DB_PATH}).",
+                   C.YELLOW)
+            cprint("    Known-face matching is OFF; Qwen handles every alert.",
+                   C.YELLOW)
+        else:
+            cprint(f"[+] Face database loaded: {len(people)} known person(s).",
+                   C.GREEN)
+            cprint("Loading YOLOv8-Face detector...", C.BLUE)
+            face_detector = load_face_detector()
+            cprint("Loading InsightFace ArcFace model...", C.BLUE)
+            arcface_model = load_arcface_model()
+            face_db = loaded_db
+    except Exception as e:
+        cprint(f"[!] Known-face matching disabled: {e}", C.YELLOW)
+        face_db, face_detector, arcface_model = {"people": {}}, None, None
+
+    manager_thread = threading.Thread(
+        target=ai_manager,
+        args=(yolo_model, face_db, face_detector, arcface_model,
+              not args.no_clean),
+        daemon=True,
+    )
     manager_thread.start()
     
     for ip in NVR_CREDENTIALS.keys():
