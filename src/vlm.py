@@ -18,7 +18,6 @@ import time
 import requests
 
 from config.settings import (
-    LM_STUDIO_MODEL,
     LM_STUDIO_URL,
     LM_STUDIO_HEALTH_URL,
     VLM_PROMPT_PERSON,
@@ -29,6 +28,7 @@ from config.settings import (
     VLM_MAX_TOKENS_MALE,
     VLM_STOP,
 )
+import config.settings as settings
 from src.analytics import stats
 from src.banner import C, cprint
 
@@ -48,15 +48,15 @@ def check_lm_studio():
         cprint(f"ERROR: LM Studio preflight failed: {e}", C.BRIGHT_RED, bold=True)
         sys.exit(1)
 
-    matched = any(LM_STUDIO_MODEL.lower() in m.lower() for m in available)
+    matched = any(settings.LM_STUDIO_MODEL.lower() in m.lower() for m in available)
     if not matched:
         cprint("ERROR: Required model not loaded in LM Studio.",
                C.BRIGHT_RED, bold=True)
-        cprint(f"  Looking for : {LM_STUDIO_MODEL}", C.YELLOW)
+        cprint(f"  Looking for : {settings.LM_STUDIO_MODEL}", C.YELLOW)
         cprint(f"  Available   : {available}", C.YELLOW)
         sys.exit(1)
 
-    cprint(f"[+] LM Studio OK  ({LM_STUDIO_MODEL})", C.BRIGHT_GREEN)
+    cprint(f"[+] LM Studio OK  ({settings.LM_STUDIO_MODEL})", C.BRIGHT_GREEN)
 
 
 def _post_to_qwen(jpeg_bytes, prompt, max_tokens):
@@ -73,7 +73,7 @@ def _post_to_qwen(jpeg_bytes, prompt, max_tokens):
         return (None, 0.0)
 
     payload = {
-        "model": LM_STUDIO_MODEL,
+        "model": settings.LM_STUDIO_MODEL,
         "messages": [{
             "role": "user",
             "content": [

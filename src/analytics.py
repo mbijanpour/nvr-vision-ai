@@ -3,17 +3,16 @@
 Per-run analytics accumulator.
 ================================================================================
 
-The Stats class collects counters and timings for YOLO, Qwen, and both
-face and hair recognition across the whole run. The module exposes a
-single shared `stats` instance that any module can import and update:
+The Stats class collects counters and timings for YOLO, Qwen, ArcFace, and
+Face YOLO across the whole run. The module exposes a single shared `stats`
+instance that any module can import and update:
 
     from src.analytics import stats
     stats.yolo_frames += 1
 
 At the end of a run, call stats.report() to print a formatted summary.
-The Qwen and face/hair sections only appear if those subsystems were used,
-so a mode-4 run (face + hair only) does not show empty Qwen blocks and
-vice versa.
+Qwen, ArcFace, and Recognition sections only appear if those subsystems
+were used, so a mode-4 run (face only) does not show empty Qwen blocks.
 ================================================================================
 """
 
@@ -24,18 +23,39 @@ class Stats:
     """Accumulates counts and timings across the whole run."""
 
     def __init__(self):
-        self.yolo_frames = 0              # how many frames YOLO analyzed
-        self.yolo_time = 0.0              # cumulative YOLO seconds
-        self.qwen_frames = 0              # how many frames Qwen analyzed
-        self.qwen_time = 0.0              # cumulative Qwen seconds
-        self.qwen_prompt_tokens = 0       # cumulative prompt tokens
-        self.qwen_completion_tokens = 0   # cumulative completion tokens
-        self.qwen_total_tokens = 0        # cumulative total tokens
-        self.faces_detected = 0           # total faces found by SCRFD
-        self.matches_found = 0            # videos flagged by FACE match
-        self.hair_matches_found = 0       # videos flagged by HAIR match only
-        self.videos_processed = 0         # videos run through the pipeline
-        self.frames_extracted = 0         # total frames pulled from all videos
+        # YOLO (person detection)
+        self.yolo_frames = 0
+        self.yolo_time = 0.0
+
+        # Qwen VLM (gender / person confirmation)
+        self.qwen_frames = 0
+        self.qwen_time = 0.0
+        self.qwen_prompt_tokens = 0
+        self.qwen_completion_tokens = 0
+        self.qwen_total_tokens = 0
+
+        # Recognition (Mode 5 / Mode F)
+        self.faces_detected = 0
+        self.matches_found = 0
+        self.hair_matches_found = 0
+
+        # ArcFace (embedding + alignment)
+        self.arc_frames = 0
+        self.arc_time = 0.0
+
+        # Face YOLO (YOLOv8-Face detection)
+        self.face_yolo_frames = 0
+        self.face_yolo_time = 0.0
+
+        # Cache diagnostics
+        self.face_cache_hits = 0
+        self.face_cache_misses = 0
+        self.face_cache_size = 0
+        self.face_zero_detections = 0
+
+        # Batch totals
+        self.videos_processed = 0
+        self.frames_extracted = 0
 
     def report(self):
         """Print a formatted analytics block to the terminal."""
@@ -44,23 +64,47 @@ class Stats:
         cprint(f"Videos processed        : {self.videos_processed}", C.WHITE)
         cprint(f"Total frames extracted  : {self.frames_extracted}", C.WHITE)
 
-        # YOLO block (fast model) — always shown, every mode uses it.
-        cprint("\n--- YOLO ---", C.BRIGHT_BLUE, bold=True)
+        # --- YOLO (person) ---
+        cprint("\n--- YOLO (Person) ---", C.BRIGHT_BLUE, bold=True)
         cprint(f"Frames analyzed         : {self.yolo_frames}", C.BLUE)
         cprint(f"Total time              : {self.yolo_time:.2f}s", C.BLUE)
         if self.yolo_frames > 0:
             avg_ms = (self.yolo_time / self.yolo_frames) * 1000
             cprint(f"Average per frame       : {avg_ms:.1f} ms", C.BLUE)
 
-        # Recognition block — only shown if faces or hair were involved.
+        # --- Face YOLO ---
+        if self.face_yolo_frames > 0:
+            cprint("\n--- YOLOv8-Face ---", C.BRIGHT_CYAN, bold=True)
+            cprint(f"Crops analyzed          : {self.face_yolo_frames}", C.CYAN)
+            cprint(f"Total time              : {self.face_yolo_time:.2f}s", C.CYAN)
+            avg_ms = (self.face_yolo_time / self.face_yolo_frames) * 1000
+            cprint(f"Average per crop        : {avg_ms:.1f} ms", C.CYAN)
+
+        # --- ArcFace ---
+        if self.arc_frames > 0:
+            cprint("\n--- ArcFace (Embedding) ---", C.BRIGHT_MAGENTA, bold=True)
+            cprint(f"Crops embedded          : {self.arc_frames}", C.MAGENTA)
+            cprint(f"Total time              : {self.arc_time:.2f}s", C.MAGENTA)
+            avg_ms = (self.arc_time / self.arc_frames) * 1000
+            cprint(f"Average per crop        : {avg_ms:.1f} ms", C.MAGENTA)
+
+        # --- Recognition summary ---
         if (self.faces_detected > 0 or self.matches_found > 0
                 or self.hair_matches_found > 0):
             cprint("\n--- Recognition ---", C.BRIGHT_CYAN, bold=True)
             cprint(f"Faces detected          : {self.faces_detected}", C.CYAN)
             cprint(f"Face-matched videos     : {self.matches_found}", C.CYAN)
             cprint(f"Hair-matched videos     : {self.hair_matches_found}", C.CYAN)
+            total_lookups = self.face_cache_hits + self.face_cache_misses
+            if total_lookups > 0:
+                hit_rate = (self.face_cache_hits / total_lookups) * 100
+                cprint(f"Cache hits / misses     : {self.face_cache_hits} / "
+                       f"{self.face_cache_misses} ({hit_rate:.1f}% hit)",
+                       C.CYAN)
+            cprint(f"Cache entries           : {self.face_cache_size}", C.CYAN)
+            cprint(f"Zero-face detections    : {self.face_zero_detections}", C.CYAN)
 
-        # Qwen block — only shown if Qwen was used.
+        # --- Qwen ---
         if self.qwen_frames > 0:
             cprint("\n--- Qwen (VLM) ---", C.BRIGHT_MAGENTA, bold=True)
             cprint(f"Frames analyzed         : {self.qwen_frames}", C.MAGENTA)
@@ -81,12 +125,12 @@ class Stats:
                 cprint(f"Avg per call            : {avg_prompt:.0f} prompt + "
                        f"{avg_completion:.1f} completion", C.MAGENTA)
 
-        # Combined inference time
-        total_time = self.yolo_time + self.qwen_time
+        # --- Combined inference time ---
+        total_time = self.yolo_time + self.qwen_time + self.arc_time + self.face_yolo_time
         cprint(f"\nTotal inference time    : {total_time:.2f}s",
                C.BRIGHT_WHITE, bold=True)
 
-        # Speed ratio justifies the two-stage design.
+        # --- Speed ratio (YOLO vs Qwen) ---
         if self.yolo_frames > 0 and self.qwen_frames > 0:
             yolo_avg_ms = (self.yolo_time / self.yolo_frames) * 1000
             qwen_avg_ms = (self.qwen_time / self.qwen_frames) * 1000
@@ -95,7 +139,7 @@ class Stats:
                    C.BRIGHT_YELLOW, bold=True)
 
     def reset(self):
-        """Zero all counters. Called at the start of each run in menu mode."""
+        """Zero all counters. Called at the start of each run."""
         self.yolo_frames = 0
         self.yolo_time = 0.0
         self.qwen_frames = 0
@@ -106,6 +150,14 @@ class Stats:
         self.faces_detected = 0
         self.matches_found = 0
         self.hair_matches_found = 0
+        self.arc_frames = 0
+        self.arc_time = 0.0
+        self.face_yolo_frames = 0
+        self.face_yolo_time = 0.0
+        self.face_cache_hits = 0
+        self.face_cache_misses = 0
+        self.face_cache_size = 0
+        self.face_zero_detections = 0
         self.videos_processed = 0
         self.frames_extracted = 0
 

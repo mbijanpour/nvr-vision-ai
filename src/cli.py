@@ -61,10 +61,10 @@ import time
 from datetime import datetime
 
 from config.settings import (
-    LM_STUDIO_MODEL,
     YOLO_CONF_THRESHOLD,
     DELETE_FILES,
     MODEL_PATH,
+    YOLO_MODEL_NAME,
     LOGS_DIR,
     FRAME_CONFIG_PERSON,
     FRAME_CONFIG_GENDER,
@@ -73,7 +73,9 @@ from config.settings import (
     KNOWN_FACE_THRESHOLD,
     HAIR_LOG_ENABLED,
     HAIR_LOG_TOP_N,
+    FACE_YOLO_MODEL_NAME,
 )
+import config.settings as settings
 from src.analytics import stats
 from src.banner import C, cprint, section_header, print_banner
 from src.logging_setup import init_logging, write_json_summary, close_logging
@@ -83,7 +85,9 @@ from src.pipeline import (
     check_video_gender,
     check_video_male,
     check_video_face_target,
+    check_video_face_capture,
     find_videos,
+    reset_video_counters,
 )
 from src.vlm import check_lm_studio
 
@@ -135,7 +139,7 @@ def _get_face_detector():
     global _face_detector_cache
     if _face_detector_cache is None:
         from src.face import load_face_detector
-        cprint("[+] Loading YOLOv8-Face detector...", C.CYAN)
+        cprint(f"[+] Loading YOLOv8-Face detector ({FACE_YOLO_MODEL_NAME})...", C.CYAN)
         try:
             _face_detector_cache = load_face_detector()
         except RuntimeError as e:
@@ -238,7 +242,7 @@ def _print_person_result(result, bucket, is_delete):
 
 
 def _print_person_yolo_result(result, bucket, is_delete):
-    """Print helper for mode 5 (YOLO-only person detection)."""
+    """Print helper for mode 2 (YOLO-only person detection)."""
     if result is True:
         cprint("RESULT: HUMAN DETECTED (YOLO) -> KEEP", C.BRIGHT_GREEN, bold=True)
     elif result is False:
@@ -288,8 +292,8 @@ def _print_target_result(result, bucket, is_delete):
 
 MODES = {
     "1": {
-        "name": "Person detection",
-        "description": "Keep clips containing any human. Delete empty clips. Saves a crop of each confirmed human.",
+        "name": "Human detection (YOLO + VLM)",
+        "description": "Keep clips containing any human, confirmed by Qwen. Delete empty clips. Saves a crop of each confirmed human.",
         "pipeline_fn": check_video_person,
         "classify_fn": _classify_person,
         "print_result": _print_person_result,
@@ -300,14 +304,16 @@ MODES = {
         "crop_dir_slug": "person_matches",
     },
     "2": {
-        "name": "Female detection",
-        "description": "Keep clips containing a female. Delete male-only and empty.",
-        "pipeline_fn": check_video_gender,
-        "classify_fn": _classify_female,
-        "print_result": _print_female_result,
-        "frame_config": FRAME_CONFIG_GENDER,
-        "needs_qwen": True,
+        "name": "Human detection (YOLO Only)",
+        "description": "Keep clips containing any human. No LM Studio required. Faster than mode 1 but subject to YOLO false positives. Saves a crop of each detected human.",
+        "pipeline_fn": check_video_person_yolo,
+        "classify_fn": _classify_person,
+        "print_result": _print_person_yolo_result,
+        "frame_config": FRAME_CONFIG_PERSON,
+        "needs_qwen": False,
         "needs_target": False,
+        "needs_crop_dir": True,
+        "crop_dir_slug": "yolo_person_matches",
     },
     "3": {
         "name": "Male detection",
@@ -320,8 +326,18 @@ MODES = {
         "needs_target": False,
     },
     "4": {
-        "name": "Known faces match (face + hair)",
-        "description": "Flag clips containing anyone in the known-faces database. Face match is high confidence; hair colour is the fallback. Flag only, never deletes.",
+        "name": "Female detection",
+        "description": "Keep clips containing a female. Delete male-only and empty.",
+        "pipeline_fn": check_video_gender,
+        "classify_fn": _classify_female,
+        "print_result": _print_female_result,
+        "frame_config": FRAME_CONFIG_GENDER,
+        "needs_qwen": True,
+        "needs_target": False,
+    },
+    "5": {
+        "name": "Face recognition (YOLO + ARC)",
+        "description": "Flag clips containing anyone in the known-faces database. ArcFace face match is high confidence; hair colour is the fallback. Flag only, never deletes.",
         "pipeline_fn": check_video_face_target,
         "classify_fn": _classify_target,
         "print_result": _print_target_result,
@@ -329,19 +345,30 @@ MODES = {
         "needs_qwen": False,
         "needs_target": True,
     },
-    "5": {
-        "name": "Person detection (YOLO only)",
-        "description": "Keep clips containing any human. No LM Studio required. Faster than mode 1 but subject to YOLO false positives. Saves a crop of each detected human.",
-        "pipeline_fn": check_video_person_yolo,
-        "classify_fn": _classify_person,
-        "print_result": _print_person_yolo_result,
-        "frame_config": FRAME_CONFIG_PERSON,
+    "F": {
+        "name": "Face Capture (YOLOv8-Face)",
+        "description": "Harvest every face found by YOLOv8-Face and save the crops so they can be filed into targets/<person_name>/. No Qwen, no database matching.",
+        "pipeline_fn": check_video_face_capture,
+        "classify_fn": lambda r: ("faces_found", False) if r == "faces_found" else ("empty", False),
+        "print_result": lambda r, b, d: cprint(f"  RESULT: {r}", C.CYAN),
+        "frame_config": FRAME_CONFIG_FACE,
         "needs_qwen": False,
         "needs_target": False,
         "needs_crop_dir": True,
-        "crop_dir_slug": "yolo_person_matches",
+        "crop_dir_slug": "face_captures",
     },
 }
+
+
+def _mode_never_deletes(mode):
+    """
+    True for modes that flag or capture only and never remove a video.
+
+    Mode 5 (known faces) and mode F (face capture) both return a classify
+    tuple whose is_delete flag is always False, so delete mode stays inert
+    there; the confirmation screens and run summary say so explicitly.
+    """
+    return bool(mode["needs_target"]) or mode["pipeline_fn"] is check_video_face_capture
 
 
 # =============================================================================
@@ -380,17 +407,17 @@ def _show_menu():
 
     delete_color = C.BRIGHT_RED if _delete_mode else C.BRIGHT_GREEN
     if _delete_mode:
-        delete_str = "ON  (WILL DELETE — modes 1, 2, 3, 5 only)"
+        delete_str = "ON  (WILL DELETE — modes 1, 2, 3, 4 only)"
     else:
         delete_str = "OFF (dry run)"
     cprint(f"Delete mode : {delete_str}", delete_color, bold=True)
 
     if _lm_studio_ok is True:
-        cprint(f"Qwen model  : {LM_STUDIO_MODEL} (available)", C.MAGENTA)
+        cprint(f"Qwen model  : {settings.LM_STUDIO_MODEL} (available)", C.MAGENTA)
     elif _lm_studio_ok is False:
-        cprint(f"Qwen model  : {LM_STUDIO_MODEL} (unavailable)", C.YELLOW)
+        cprint(f"Qwen model  : {settings.LM_STUDIO_MODEL} (unavailable)", C.YELLOW)
     else:
-        cprint(f"Qwen model  : {LM_STUDIO_MODEL}", C.DIM)
+        cprint(f"Qwen model  : {settings.LM_STUDIO_MODEL}", C.DIM)
 
     yolo_status = "loaded" if _yolo_model_cache is not None else "not loaded"
     cprint(f"YOLO model  : {MODEL_PATH.name if MODEL_PATH else 'NOT FOUND'} ({yolo_status})", C.BLUE)
@@ -404,7 +431,7 @@ def _show_menu():
         cprint(f"      {cfg['width']}px, every {cfg['interval_seconds']}s, {cfg['min_frames']}-{cfg['max_frames']} frames", C.DIM)
 
     print()
-    cprint("[d] Toggle delete mode (does not affect mode 4 — flag-only)", C.WHITE)
+    cprint("[d] Toggle delete mode (does not affect modes 5 and F — flag/capture only)", C.WHITE)
     cprint("[q] Quit", C.WHITE)
     print()
 
@@ -451,12 +478,12 @@ def _prompt_folder():
 # =============================================================================
 
 def _build_crop_context(mode):
-    """Build a context dict for modes that save crops but don't need target reference photos (modes 1 and 5)."""
+    """Build a context dict for crop-only modes (1, 2 and F) that need no target photos."""
     ts = datetime.now().strftime("%Y%m%d_%H%M%S")
     slug = mode.get("crop_dir_slug", "crops")
     matches_dir = LOGS_DIR / slug / f"run_{ts}"
     matches_dir.mkdir(parents=True, exist_ok=True)
-    cprint(f"\nHuman crops will be saved to: {matches_dir}", C.CYAN)
+    cprint(f"\nCrops will be saved to: {matches_dir}", C.CYAN)
     return {"matches_dir": matches_dir}
 
 
@@ -538,8 +565,8 @@ def _confirm_run(mode, folder):
     cfg = mode["frame_config"]
     cprint(f"Frame config: {cfg['width']}px, every {cfg['interval_seconds']}s, {cfg['min_frames']}-{cfg['max_frames']} frames", C.CYAN)
 
-    if mode["needs_target"]:
-        cprint("Deletion    : DISABLED (mode 4 is flag-only)", C.BRIGHT_GREEN, bold=True)
+    if _mode_never_deletes(mode):
+        cprint("Deletion    : DISABLED (flag/capture mode)", C.BRIGHT_GREEN, bold=True)
     else:
         delete_color = C.BRIGHT_RED if _delete_mode else C.BRIGHT_GREEN
         delete_str = "ON  (WILL DELETE)" if _delete_mode else "OFF (dry run)"
@@ -617,22 +644,26 @@ def _run_batch(folder, yolo_model, mode, context=None):
         return
 
     stats.reset()
+    reset_video_counters()
     buckets = {}
 
     cfg = mode["frame_config"]
     mode_key = next((k for k, v in MODES.items() if v is mode), mode.get("name", "?"))
 
     print()
-    cprint(f"Found {len(videos)} video(s) in {folder}", C.BRIGHT_WHITE, bold=True)
     cprint(f"Mode          : {mode['name']}", C.MAGENTA)
     cprint(f"YOLO model    : {MODEL_PATH.name} (conf >= {YOLO_CONF_THRESHOLD})", C.BLUE)
-    cprint(f"Frame config  : {cfg['width']}px, every {cfg['interval_seconds']}s, {cfg['min_frames']}-{cfg['max_frames']} frames", C.CYAN)
+    cprint(f"Face model    : {FACE_YOLO_MODEL_NAME}", C.BLUE) # <-- ADD THIS LINE
+    cprint(f"Frame config  : {cfg['width']}px, every {cfg['interval_seconds']}s, "
+           f"{cfg['min_frames']}-{cfg['max_frames']} frames", C.CYAN)
 
     if mode["needs_target"]:
         known_people = len(((context or {}).get("face_db") or {}).get("people") or {})
         cprint(f"Known faces   : {known_people} person(s) in DB", C.CYAN)
         cprint(f"Face threshold: {context.get('threshold', '?')}", C.CYAN)
         cprint("Delete mode   : DISABLED (flag-only mode)", C.BRIGHT_GREEN, bold=True)
+    elif _mode_never_deletes(mode):
+        cprint("Delete mode   : DISABLED (capture-only mode)", C.BRIGHT_GREEN, bold=True)
     else:
         delete_color = C.BRIGHT_RED if _delete_mode else C.BRIGHT_GREEN
         delete_str = "ON (will delete)" if _delete_mode else "OFF (dry run)"
@@ -677,8 +708,8 @@ def _run_batch(folder, yolo_model, mode, context=None):
         "ended_at": datetime.now().isoformat(),
         "mode": mode_key,
         "folder": folder,
-        "delete_mode": (_delete_mode if not mode["needs_target"] else False),
-        "qwen_model": LM_STUDIO_MODEL,
+        "delete_mode": False if _mode_never_deletes(mode) else _delete_mode,
+        "qwen_model": settings.LM_STUDIO_MODEL,
         "yolo_model": MODEL_PATH.name if MODEL_PATH else None,
         "frame_config": cfg,
         "total_videos": len(videos),
@@ -781,8 +812,8 @@ def main():
 
     if MODEL_PATH is None:
         cprint("ERROR: Could not find the YOLO model file.", C.BRIGHT_RED, bold=True)
-        cprint(f"Looked for: {_PROJECT_ROOT}/yolov8n.pt", C.YELLOW)
-        cprint(f"Also tried: {_PROJECT_ROOT}/models/yolov8n.pt", C.YELLOW)
+        cprint(f"Looked for: {_PROJECT_ROOT}/{YOLO_MODEL_NAME}", C.YELLOW)
+        cprint(f"Also tried: {_PROJECT_ROOT}/models/{YOLO_MODEL_NAME}", C.YELLOW)
         close_logging()
         sys.exit(1)
 
@@ -796,6 +827,9 @@ def main():
             if choice == "d":
                 _delete_mode = not _delete_mode
                 continue
+
+            if choice not in MODES and choice.upper() in MODES:
+                choice = choice.upper()
 
             if choice not in MODES:
                 cprint(f"Unknown choice '{choice}'.", C.YELLOW)

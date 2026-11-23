@@ -30,11 +30,33 @@ from config.settings import (
     KNOWN_FACE_THRESHOLD,
 )
 from src.banner import C, cprint, print_banner
+from src.analytics import stats
 from src.detectors.person import yolo_detect_person
-from src.face import load_arcface_model, load_face_detector, match_known_face
+from src.face import (
+    RecognitionCache,
+    load_arcface_model,
+    load_face_detector,
+    match_known_face,
+)
 from src.vlm import qwen_confirm_person
 from services.face_db import load_face_database
 from ultralytics import YOLO
+
+# Per-camera identity caches for recognition throttling. Background AI works
+# one snapshot per event, so cache ages are counted in seconds (frame_idx is
+# wall-clock time) rather than video frames.
+_face_caches = {}
+_face_caches_lock = threading.Lock()
+
+
+def _camera_face_cache(cam_key):
+    """Return the shared RecognitionCache for one camera, creating it once."""
+    with _face_caches_lock:
+        cache = _face_caches.get(cam_key)
+        if cache is None:
+            cache = RecognitionCache()
+            _face_caches[cam_key] = cache
+        return cache
 
 # =============================================================================
 # CONFIGURATION
@@ -156,13 +178,28 @@ def process_motion_event(nvr_ip, channel, yolo_model, face_db=None,
             crop_bgr = _crop_best_person(pil_image, best_box)
             if crop_bgr is not None:
                 try:
+                    # Throttle: reuse a nearby identity from the last few
+                    # seconds instead of paying 1.5-2s for ArcFace again.
+                    cache = _camera_face_cache(cam_key)
+                    hits_before = stats.face_cache_hits
                     matched_name, face_score, face_size = match_known_face(
                         crop_bgr,
                         face_db or {"people": {}},
                         face_detector,
                         arcface_model,
                         KNOWN_FACE_THRESHOLD,
+                        face_cache=cache,
+                        frame_idx=int(now),
+                        # Absolute body position keeps the key stable across
+                        # snapshots on a fixed camera; the face may be 0px.
+                        centroid_offset=(float(best_box[0]), float(best_box[1])),
                     )
+                    if stats.face_cache_hits > hits_before:
+                        cprint(f"    [{nvr_ip} Ch{channel}] CACHED MATCH: "
+                               f"{matched_name} ({face_score:.3f})", C.CYAN)
+                    else:
+                        cprint(f"    [{nvr_ip} Ch{channel}] FRESH MATCH: "
+                               f"{matched_name} ({face_score:.3f})", C.DIM)
                 except Exception as e:
                     cprint(f"    [{nvr_ip} Ch{channel}] Face match error: {e}",
                            C.YELLOW)

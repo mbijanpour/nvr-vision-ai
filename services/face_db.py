@@ -31,6 +31,7 @@ from PIL import Image
 
 from config.settings import FACE_DB_PATH, FACE_YOLO_CONF_THRESHOLD
 from src.face import (
+    _face_crop_with_margin,
     _face_embedding,
     _largest_face_box,
     load_arcface_model,
@@ -68,13 +69,10 @@ def _embed_image(path: Path, face_detector, arcface_model) -> np.ndarray | None:
         bbox, face_size = _largest_face_box(face_detector, bgr)
         if bbox is None or face_size <= 0:
             return None
-        h, w = bgr.shape[:2]
-        x1, y1, x2, y2 = bbox
-        x1 = max(0, min(w - 1, int(x1)))
-        y1 = max(0, min(h - 1, int(y1)))
-        x2 = max(x1 + 1, min(w, int(x2)))
-        y2 = max(y1 + 1, min(h, int(y2)))
-        embedding = _face_embedding(arcface_model, bgr[y1:y2, x1:x2])
+        crop = _face_crop_with_margin(bgr, bbox)
+        if crop is None or crop.size == 0:
+            return None
+        embedding = _face_embedding(arcface_model, crop)
     except Exception:
         return None
     if embedding is None:

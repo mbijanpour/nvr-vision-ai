@@ -47,6 +47,8 @@ Mode 4 has two-tier output:
 ================================================================================
 """
 
+import functools
+import gc
 import io
 import time
 from pathlib import Path
@@ -63,11 +65,18 @@ from config.settings import (
     HAIR_MATCH_THRESHOLD,
     HAIR_MATCH_MIN_FRAMES,
     KNOWN_FACE_THRESHOLD,
+    FACE_YOLO_CONF_THRESHOLD,
 )
 from src.analytics import stats
 from src.banner import C, cprint
 from src.detectors.person import yolo_detect_person
-from src.face import match_person, effective_threshold, match_known_face
+from src.face import (
+    load_face_detector,
+    match_person,
+    effective_threshold,
+    match_known_face,
+    RecognitionCache,
+)
 from src.hair import hair_match_score
 from src.video import get_video_duration, stream_frames
 from src.vlm import qwen_confirm_person, qwen_classify_gender, qwen_classify_male
@@ -166,9 +175,32 @@ def _save_person_crop(pil_image, box, matches_dir, video_stem, frame_idx, conf):
 
 
 # =============================================================================
+# Per-video resource guard
+# =============================================================================
+
+def _release_memory_after_video(pipeline_fn):
+    """
+    Guarantee `_release_video_memory` runs once per video, in every mode.
+
+    Each per-video function has several early returns ("target_found",
+    "empty", decode failure, …), so a wrapper is safer than hand-adding a
+    finally block to every body. The wrapper resolves `_release_video_memory`
+    at call time, so its later definition in this module is fine.
+    """
+    @functools.wraps(pipeline_fn)
+    def wrapper(video_path, *args, **kwargs):
+        try:
+            return pipeline_fn(video_path, *args, **kwargs)
+        finally:
+            _release_video_memory(Path(video_path).name)
+    return wrapper
+
+
+# =============================================================================
 # Mode 1 — Person detection (YOLO + Qwen)
 # =============================================================================
 
+@_release_memory_after_video
 def check_video_person(video_path, yolo_model, matches_dir=None):
     """
     Person mode: does this video contain any human?
@@ -263,6 +295,7 @@ def check_video_person(video_path, yolo_model, matches_dir=None):
 # Mode 5 — Person detection (YOLO only)
 # =============================================================================
 
+@_release_memory_after_video
 def check_video_person_yolo(video_path, yolo_model, matches_dir=None):
     """
     YOLO-only person mode: does this video contain any human?
@@ -344,6 +377,7 @@ def check_video_person_yolo(video_path, yolo_model, matches_dir=None):
 # Modes 2 & 3 — Female / male detection (shared implementation)
 # =============================================================================
 
+@_release_memory_after_video
 def _check_video_gender_impl(video_path, yolo_model, target, opposite, classify_fn):
     """
     Shared implementation for female/male modes.
@@ -497,10 +531,77 @@ def _save_match_crop(crop_bgr, matches_dir, filename, label):
         cprint(f"      WARN: could not save {label} crop: {e}", C.YELLOW)
 
 
-def check_video_face_target(video_path, yolo_model, face_db,
-                            face_detector=None, arcface_model=None,
-                            threshold=KNOWN_FACE_THRESHOLD, matches_dir=None,
-                            hair_signatures=None, hair_log=None):
+# VRAM diagnostics. The 59-video benchmark died silently around video 30;
+# logging every 10th video turns that into a visible last-known-good point.
+_VRAM_WARN_GB = 7.0
+_VRAM_LOG_EVERY = 10
+_videos_released = 0
+
+
+def _log_vram(tag=""):
+    """Print allocated/reserved VRAM, and free CUDA blocks above the cap."""
+    try:
+        import torch
+        if not torch.cuda.is_available():
+            cprint(f"      VRAM {tag}: CUDA not available", C.DIM)
+            return
+        gb = 1024 ** 3
+        allocated = torch.cuda.memory_allocated() / gb
+        reserved = torch.cuda.memory_reserved() / gb
+        cprint(f"      VRAM {tag}: allocated {allocated:.2f} GB | "
+               f"reserved {reserved:.2f} GB", C.CYAN)
+        if allocated > _VRAM_WARN_GB:
+            cprint(f"      WARN: VRAM allocated {allocated:.2f} GB exceeds "
+                   f"{_VRAM_WARN_GB:.1f} GB - emptying CUDA cache",
+                   C.YELLOW, bold=True)
+            torch.cuda.empty_cache()
+    except Exception as e:
+        cprint(f"      WARN: VRAM probe failed ({e})", C.DIM)
+
+
+def reset_video_counters():
+    """Restart the per-run VRAM log cadence (called at the start of a batch)."""
+    global _videos_released
+    _videos_released = 0
+
+
+def _release_video_memory(label=""):
+    """
+    Drop cached frame buffers and return GPU memory to the driver.
+
+    Long batch runs accumulate Python objects (frames, crops, PIL images) and
+    CUDA allocator blocks faster than the interpreter reclaims them. Calling
+    this once per finished video keeps memory flat over hundreds of files.
+    Every 10th video also prints allocated/reserved VRAM, so a run that dies
+    silently leaves a trail showing where memory took off.
+    Best-effort: a missing torch or a CPU-only build must never break a run.
+    """
+    global _videos_released
+
+    _videos_released += 1
+    if _videos_released % _VRAM_LOG_EVERY == 0:
+        # Measured before the cleanup below, so this is the high-water mark.
+        _log_vram(f"[video {_videos_released}] after {label or 'video'}")
+
+    try:
+        gc.collect()
+    except Exception:
+        pass
+    try:
+        import torch
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+            torch.cuda.ipc_collect()
+    except Exception as e:
+        if label:
+            cprint(f"      WARN: GPU cache release skipped ({e})", C.DIM)
+
+
+def _check_video_face_target_impl(video_path, yolo_model, face_db,
+                                  face_detector=None, arcface_model=None,
+                                  threshold=KNOWN_FACE_THRESHOLD,
+                                  matches_dir=None,
+                                  hair_signatures=None, hair_log=None):
     """
     Target mode: identify a known person by face, with hair-color fallback.
 
@@ -535,6 +636,13 @@ def check_video_face_target(video_path, yolo_model, face_db,
     hair_match_frames = 0
     best_hair = None      # (frame_idx, person_idx, crop, fraction, name, hue)
     best_unknown = None   # (frame_idx, person_idx, crop, score)
+
+    # Recognition throttling: YOLOv8-Face runs on every sampled frame, but
+    # ArcFace is reused from this cache while the PERSON stays near the same
+    # spot. Keying on the body box means a subject who turns away (face 0px)
+    # still reuses their last identity. One cache per video keeps a clip from
+    # inheriting identities from the previous one.
+    face_cache = RecognitionCache()
 
     for frame_idx, jpeg_bytes in enumerate(
         stream_frames(video_path, num_frames, interval, width), 1
@@ -586,7 +694,9 @@ def check_video_face_target(video_path, yolo_model, face_db,
                 continue
 
             name, face_score, face_size = match_known_face(
-                crop, face_db, face_detector, arcface_model, threshold
+                crop, face_db, face_detector, arcface_model, threshold,
+                face_cache=face_cache, frame_idx=frame_idx,
+                centroid_offset=(float(box[0]), float(box[1])),
             )
             if face_size > 0:
                 stats.faces_detected += 1
@@ -616,7 +726,9 @@ def check_video_face_target(video_path, yolo_model, face_db,
                 "person": person_idx,
                 "face_px": face_size,
                 "face_score": round(face_score, 4) if face_size > 0 else "",
-                "identity": name if face_size > 0 else "NoFace",
+                # A cached identity can survive a 0px face; only label it
+                # NoFace when we genuinely have no identity for this person.
+                "identity": name if name != "Unknown" else ("NoFace" if face_size == 0 else "Unknown"),
                 "hair_hue": hair_hue_str,
                 "hair_frac": hair_frac,
                 "matched": False,
@@ -690,6 +802,151 @@ def check_video_face_target(video_path, yolo_model, face_db,
             label="unknown",
         )
     return "no_target"
+
+
+def check_video_face_target(video_path, yolo_model, face_db,
+                            face_detector=None, arcface_model=None,
+                            threshold=KNOWN_FACE_THRESHOLD, matches_dir=None,
+                            hair_signatures=None, hair_log=None):
+    """
+    Mode 5 entry point: known-face matching with hair-colour fallback.
+
+    Thin wrapper around the frame loop so that GPU/Python memory is released
+    exactly once per video, including on the early "target_found" return.
+    """
+    try:
+        return _check_video_face_target_impl(
+            video_path, yolo_model, face_db,
+            face_detector=face_detector,
+            arcface_model=arcface_model,
+            threshold=threshold,
+            matches_dir=matches_dir,
+            hair_signatures=hair_signatures,
+            hair_log=hair_log,
+        )
+    finally:
+        _release_video_memory(Path(video_path).name)
+
+
+def check_video_face_capture(video_path, yolo_model=None, matches_dir=None):
+    """
+    Face Capture mode: harvest every face YOLOv8-Face can find.
+
+    Unlike Mode 5 this does not care about people, identities or the known
+    faces database. It samples frames with FRAME_CONFIG_FACE, runs the face
+    detector on the whole frame, and writes each detected face as a JPEG so
+    the crops can later be filed into targets/<person_name>/.
+
+    Person YOLO is accepted for signature compatibility with the batch
+    runner but is never invoked: a full-frame face sweep finds faces the
+    person detector would crop out of view (e.g. faces at frame edges).
+
+    Args:
+        video_path  : source video
+        yolo_model  : ignored (kept for the uniform pipeline_fn signature)
+        matches_dir : destination directory for the face crops
+
+    Returns:
+        "faces_found" — at least one face crop was saved
+        "empty"       — no face detected in any sampled frame
+        None          — analysis error (caller keeps the file)
+    """
+    duration = get_video_duration(video_path)
+    plan = _compute_frame_plan(duration, FRAME_CONFIG_FACE)
+    if plan is None:
+        cprint("    Could not determine video duration.", C.YELLOW)
+        return None
+    num_frames, interval = plan
+    width = FRAME_CONFIG_FACE["width"]
+
+    cprint(f"    Duration {duration:.1f}s -> {num_frames} frames "
+           f"(every {interval:.1f}s, {width}px wide, streamed)", C.DIM)
+
+    try:
+        face_model = load_face_detector()
+    except Exception as e:
+        cprint(f"    Face detector unavailable: {e}", C.RED)
+        return None
+
+    video_stem = Path(video_path).stem
+    frame_count = 0
+    faces_saved = 0
+
+    try:
+        for frame_idx, jpeg_bytes in enumerate(
+            stream_frames(video_path, num_frames, interval, width), 1
+        ):
+            frame_count += 1
+            stats.frames_extracted += 1
+            tag = f"Frame {frame_idx}/{num_frames}"
+
+            try:
+                pil_image = Image.open(io.BytesIO(jpeg_bytes)).convert("RGB")
+            except Exception as e:
+                cprint(f"    {tag}: decode error: {e}", C.RED)
+                continue
+
+            frame_bgr = np.array(pil_image)[:, :, ::-1]
+
+            try:
+                t0 = time.perf_counter()
+                try:
+                    results = face_model(
+                        pil_image, conf=FACE_YOLO_CONF_THRESHOLD, verbose=False
+                    )[0]
+                finally:
+                    # Mode F calls the detector directly, so this is the only
+                    # place its latency is recorded for the dashboard KPI.
+                    stats.face_yolo_time += (time.perf_counter() - t0)
+                    stats.face_yolo_frames += 1
+            except Exception as e:
+                cprint(f"    {tag}: face detection error: {e}", C.RED)
+                continue
+
+            if results.boxes is None or len(results.boxes) == 0:
+                cprint(f"    {tag}: no face", C.DIM)
+                continue
+
+            boxes = results.boxes
+            xyxy = boxes.xyxy.cpu().numpy()
+            confs = boxes.conf.cpu().numpy()
+
+            h, w = frame_bgr.shape[:2]
+            found_here = 0
+            for box_idx, (box, conf) in enumerate(zip(xyxy, confs), 1):
+                x1, y1, x2, y2 = [int(round(float(v))) for v in box[:4]]
+                x1 = max(0, min(w - 1, x1))
+                y1 = max(0, min(h - 1, y1))
+                x2 = max(x1 + 1, min(w, int(x2)))
+                y2 = max(y1 + 1, min(h, int(y2)))
+                crop = frame_bgr[y1:y2, x1:x2]
+                if crop is None or crop.size == 0:
+                    continue
+
+                _save_match_crop(
+                    crop, matches_dir,
+                    f"{video_stem}__f{frame_idx}__face{box_idx}"
+                    f"__conf{float(conf):.2f}.jpg",
+                    label="face",
+                )
+                faces_saved += 1
+                found_here += 1
+
+            cprint(f"    {tag}: {found_here} face(s) saved", C.BRIGHT_CYAN)
+
+        if frame_count == 0:
+            cprint("    No frames could be streamed.", C.YELLOW)
+            return None
+
+        if faces_saved == 0:
+            cprint("    No faces detected in any sampled frame.", C.DIM)
+            return "empty"
+
+        cprint(f"    Saved {faces_saved} face crop(s) for {video_stem}",
+               C.BRIGHT_GREEN, bold=True)
+        return "faces_found"
+    finally:
+        _release_video_memory(Path(video_path).name)
 
 
 # =============================================================================

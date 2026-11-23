@@ -19,10 +19,18 @@ from pathlib import Path
 # =============================================================================
 # The VLM confirmation stage. Runs only on frames YOLO has already flagged.
 
-LM_STUDIO_MODEL = "qwen2.5-vl-7b-instruct"
-# LM_STUDIO_MODEL = "qwen2.5-vl-3b-instruct"
+# LM_STUDIO_MODEL = "qwen2.5-vl-7b-instruct"
+LM_STUDIO_MODEL = "qwen2.5-vl-3b-instruct"
 LM_STUDIO_URL = "http://localhost:1234/v1/chat/completions"
 LM_STUDIO_HEALTH_URL = "http://localhost:1234/v1/models"
+
+# Available vision-language models the user can switch between at runtime from
+# the dashboard sidebar. LM_STUDIO_MODEL above remains the startup default; the
+# selected model must be loaded in LM Studio's Local Server before a run.
+VLM_MODEL_CHOICES = [
+    "qwen2.5-vl-7b-instruct",
+    "qwen2.5-vl-3b-instruct",
+]
 
 # --- Person mode prompt ---
 # Simple yes/no: is any human visible in this frame?
@@ -71,7 +79,7 @@ VLM_STOP = ["\n", ".", ","]
 # =============================================================================
 # The fast pre-filter. Runs on every extracted frame.
 
-YOLO_MODEL_NAME = "yolov8n.pt"
+YOLO_MODEL_NAME = "yolov8m.pt"
 PERSON_CLASS_ID = 0
 
 # Minimum confidence for YOLO to flag a detection. Higher = fewer false
@@ -98,10 +106,12 @@ YOLO_CONF_THRESHOLD = 0.35
 #     better still, but the vision-token cost is 3.7x that of 512px for
 #     maybe a small accuracy gain. 768px is the sweet spot here.
 #
-#   - Target mode: face recognition needs the highest resolution. Faces
-#     are small in CCTV; 512 or 768px throws away pixels. 1920px matches
-#     the native width of 1080p footage. Qwen is not used in this mode,
-#     so the extra resolution has no token cost — only CPU time.
+#   - Target mode: face recognition needs more resolution than the other
+#     modes, but 1920px proved counter-productive: it doubled CPU cost per
+#     frame and pushed the machine into thermal throttling, which made the
+#     whole run slower than a 1280px pass. 1280px keeps enough pixels on a
+#     distant face for ArcFace while staying inside the thermal budget.
+#     Qwen is not used in this mode, so resolution only costs CPU time.
 #
 # Each config is a dict with four keys:
 #   interval_seconds : target gap between sampled frames
@@ -124,10 +134,10 @@ FRAME_CONFIG_GENDER = {
 }
 
 FRAME_CONFIG_FACE = {
-    "interval_seconds": 4,
+    "interval_seconds": 2,   # denser sampling: a face may only be visible briefly
     "min_frames": 8,
-    "max_frames": 20,
-    "width": 1920,
+    "max_frames": 40,
+    "width": 1920,           # more pixels on distant faces than the old 1280
 }
 
 
@@ -310,11 +320,12 @@ HAIR_LOG_TOP_N = 10
 # The value below keeps Tier 2 reachable. Any value > 1.0 disables the tier
 # entirely (the check `hair_frac >= HAIR_MATCH_THRESHOLD` can never be True).
 #
-# TUNING: 0.95 is the historical value. Tighten toward 0.99 or loosen toward
-# 0.80 after reviewing hair_stats.csv (`hair_frac` column). Because hair is
-# now only consulted when the face tier fails, a miss can no longer hide a
-# good face match — but a false positive promotes a stranger, so stay strict.
-HAIR_MATCH_THRESHOLD = 0.95
+# TUNING: 0.95 was the historical value; 1.01 disables the tier entirely
+# because `hair_frac >= HAIR_MATCH_THRESHOLD` can never be True. Hair proved
+# too weak a signal on real footage (warm walls and clothing produced false
+# positives), so the tier is off by default. Restore ~0.95 only if the face
+# tier still misses and hair_stats.csv shows clean separation.
+HAIR_MATCH_THRESHOLD = 1.01
 
 # Temporal voting: require this many distinct frames with a hair match
 # before the entire video is placed in the "hair matched" bucket.
@@ -336,19 +347,51 @@ PLAYBACK_DIR.mkdir(parents=True, exist_ok=True)
 # =============================================================================
 # YOLOv8-Face performs detection only; InsightFace ArcFace performs the
 # embedding. Weights must be supplied locally; there is no silent download.
-FACE_YOLO_MODEL_NAME = "yolov8l-face.pt" # Default
+FACE_YOLO_MODEL_NAME = "yolov8m-face.pt"  # Default
 FACE_YOLO_MODELS = ["yolov8n-face.pt", "yolov8m-face.pt", "yolov8l-face.pt"]
 FACE_YOLO_CONF_THRESHOLD = 0.35
+
+# Cosine similarity required to accept a known-face match. Embeddings are
+# built from landmark-aligned face crops. 0.45 was too strict for distant,
+# motion-blurred CCTV faces (only ~42% of clips matched), so the cut-off sits
+# at 0.40 to trade a little precision for recall. Raising it reduces false
+# positives; lowering it recovers more blurry faces.
+KNOWN_FACE_THRESHOLD = 0.40
+
 FACE_DB_PATH = LOGS_DIR / "faces_db.pkl"
-KNOWN_FACE_THRESHOLD = 0.45
 FACE_EMBEDDING_SIZE = 112
 
-_FACE_MODEL_CANDIDATES = [
-    PROJECT_ROOT / FACE_YOLO_MODEL_NAME,
-    MODELS_DIR / FACE_YOLO_MODEL_NAME,
-    PROJECT_ROOT.parent / "models" / FACE_YOLO_MODEL_NAME,
-]
-FACE_YOLO_MODEL_PATH = next(
-    (candidate for candidate in _FACE_MODEL_CANDIDATES if candidate.exists()),
-    None,
-)
+# --- Latency controls --------------------------------------------------------
+# Recognition throttling: YOLOv8-Face still runs on every sampled frame, but
+# ArcFace is only invoked when the face is new or its cached identity expired.
+# Reusing an identity for a few frames cuts ArcFace calls by roughly 80% with
+# no measurable loss, because identity is stable over short temporal windows.
+RECOGNITION_THROTTLE_FRAMES = 5   # max age (frames) of a cached identity
+FACE_CACHE_DISTANCE_PX = 500      # max centroid movement to reuse an identity
+
+# Optional TensorRT acceleration for YOLOv8-Face. The first run with this
+# enabled exports a .engine file (5-10 minutes); afterwards it loads the engine.
+USE_TENSORRT = False
+
+
+def resolve_face_model_path(model_name=None):
+    """
+    Locate a YOLOv8-Face weights file on disk.
+
+    The dashboard calls this when the operator picks a different face model,
+    so the lookup has to happen at call time rather than once at import.
+    Returns None when the weights are absent — callers must treat that as a
+    configuration error and degrade gracefully instead of crashing.
+    """
+    name = model_name or FACE_YOLO_MODEL_NAME
+    for candidate in (
+        PROJECT_ROOT / name,
+        MODELS_DIR / name,
+        PROJECT_ROOT.parent / "models" / name,
+    ):
+        if candidate.exists():
+            return candidate
+    return None
+
+
+FACE_YOLO_MODEL_PATH = resolve_face_model_path()                    

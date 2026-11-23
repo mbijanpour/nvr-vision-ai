@@ -1,0 +1,79 @@
+# =============================================================================
+# NVR VISION AI - INTELLIGENCE PLATFORM THEME
+# =============================================================================
+# Surfaces, typography and radii live here so the app does not have to fight
+# Streamlit's internal CSS. Only the things that config.toml cannot express
+# (tab underline, outlined buttons, the header card) are done with CSS in
+# dashboard/app.py.
+#
+# `base = "dark"` at the [theme] level locks the app to one appearance, which
+# also hides the Light/Dark toggle in the settings menu.
+
+[theme]
+base = "dark"
+
+# --- Palette: Palantir Gotham ---
+primaryColor = "#548FC7"
+backgroundColor = "#101418"
+secondaryBackgroundColor = "#191F26"
+textColor = "#E4EAF0"
+borderColor = "#2B343E"
+linkColor = "#548FC7"
+linkUnderline = false
+codeBackgroundColor = "#050505"
+codeTextColor = "#36A477"
+greenColor = "#36A477"
+yellowColor = "#D6A44A"
+orangeColor = "#D6A44A"
+redColor = "#D45C62"
+blueColor = "#548FC7"
+grayColor = "#8995A2"
+
+# --- Typography ---
+font = "'Inter':https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap"
+headingFont = "'Inter':https://fonts.googleapis.com/css2?family=Inter:wght@500;600;700&display=swap"
+codeFont = "'JetBrains Mono':https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500&display=swap"
+baseFontSize = 14
+baseFontWeight = 400
+codeFontSize = "13px"
+headingFontSizes = ["22px", "18px", "16px", "15px", "14px", "12px"]
+headingFontWeights = [700, 600, 600, 600, 500, 500]
+metricValueFontSize = "1.5rem"
+metricValueFontWeight = 600
+
+# --- Geometry: sharp edges only ---
+baseRadius = "0rem"
+buttonRadius = "0rem"
+showWidgetBorder = true
+showSidebarBorder = true
+paddingTop = "1rem"
+paddingBottom = "2rem"
+
+# --- Tables ---
+dataframeBorderColor = "#2B343E"
+dataframeHeaderBackgroundColor = "#1E252D"
+dataframeHeaderTextColor = "#548FC7"
+
+# --- Chart palette kept in the same family ---
+chartCategoricalColors = [
+    "#548FC7",
+    "#36A477",
+    "#D6A44A",
+    "#D45C62",
+    "#8995A2",
+    "#6FA8D6",
+    "#2F7F5F",
+    "#A87C36",
+]
+
+[theme.sidebar]
+backgroundColor = "#141A20"
+secondaryBackgroundColor = "#191F26"
+textColor = "#E4EAF0"
+borderColor = "#2B343E"
+primaryColor = "#548FC7"
+linkColor = "#548FC7"
+codeBackgroundColor = "#050505"
+codeTextColor = "#36A477"
+paddingTop = "1rem"
+paddingBottom = "2rem"

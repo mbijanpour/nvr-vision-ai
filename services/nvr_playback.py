@@ -221,6 +221,25 @@ def _safe_filename(value: str) -> str:
     return re.sub(r"[^A-Za-z0-9_.-]+", "_", value).strip("_") or "clip"
 
 
+def _parse_hhmm(value: str) -> tuple[int, int]:
+    """
+    Parse a 24-hour "HH:MM" string into (hour, minute).
+
+    Raises:
+        NVRPlaybackError: malformed text or an out-of-range clock value.
+    """
+    parts = str(value).strip().split(":")
+    if len(parts) != 2:
+        raise NVRPlaybackError(f"Invalid time format {value!r}. Use HH:MM.")
+    try:
+        hour, minute = int(parts[0]), int(parts[1])
+    except (TypeError, ValueError) as exc:
+        raise NVRPlaybackError(f"Invalid time format {value!r}. Use HH:MM.") from exc
+    if not (0 <= hour < 24 and 0 <= minute < 60):
+        raise NVRPlaybackError(f"Time out of range: {value!r}")
+    return hour, minute
+
+
 def _create_find_object(base_url: str, user: str, pwd: str) -> str:
     url = f"{base_url}/cgi-bin/mediaFileFind.cgi?action=factory.create"
     with _request("GET", url, user, pwd) as response:
@@ -326,9 +345,21 @@ def find_recordings(
     date_str: str,
     user: str,
     pwd: str,
+    start_time: str | None = None,  # "HH:MM"
+    end_time: str | None = None,    # "HH:MM"
 ) -> list[dict[str, str]]:
     """
-    Find recordings for one channel and one local calendar date.
+    Find recordings for one channel, one local calendar date, and an optional
+    local time window.
+
+    Args:
+        start_time: "HH:MM" local clock time; None or "" means 00:00.
+        end_time:   "HH:MM" local clock time; None or "" means the end of the
+                    day. "23:59" is treated as 23:59:59 so a full-day search
+                    still covers the final minute.
+
+    Raises:
+        NVRPlaybackError: invalid date, channel, or time window.
     """
     try:
         local_day = datetime.strptime(str(date_str), "%Y-%m-%d")
@@ -339,10 +370,30 @@ def find_recordings(
     if channel < 1:
         raise NVRPlaybackError("Channel must be at least 1.")
 
+    if start_time not in (None, ""):
+        start_hour, start_minute = _parse_hhmm(start_time)
+        local_start = local_day.replace(
+            hour=start_hour, minute=start_minute, second=0, microsecond=0
+        )
+    else:
+        local_start = local_day.replace(hour=0, minute=0, second=0, microsecond=0)
+
+    if end_time not in (None, ""):
+        end_hour, end_minute = _parse_hhmm(end_time)
+        end_second = 59 if (end_hour, end_minute) == (23, 59) else 0
+        local_end = local_day.replace(
+            hour=end_hour, minute=end_minute, second=end_second, microsecond=0
+        )
+    else:
+        local_end = local_day.replace(hour=23, minute=59, second=59, microsecond=0)
+
+    if local_end <= local_start:
+        raise NVRPlaybackError(
+            f"End time {local_end:%H:%M:%S} must be after start time {local_start:%H:%M:%S}."
+        )
+
     base_url = _base_url(nvr_ip)
     offset = timedelta(seconds=get_nvr_time_offset(nvr_ip, user, pwd))
-    local_start = local_day.replace(hour=0, minute=0, second=0, microsecond=0)
-    local_end = local_day.replace(hour=23, minute=59, second=59, microsecond=0)
     nvr_start = local_start + offset
     nvr_end = local_end + offset
 
