@@ -1,6 +1,6 @@
 """
 ================================================================================
-Hair color logging primitives (Mode 4).
+Hair color logging primitives (Mode 5).
 ================================================================================
 
 Records the hair color of each person crop so the user can sort a CSV by

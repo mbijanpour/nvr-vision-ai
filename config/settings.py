@@ -19,8 +19,8 @@ from pathlib import Path
 # =============================================================================
 # The VLM confirmation stage. Runs only on frames YOLO has already flagged.
 
-# LM_STUDIO_MODEL = "qwen2.5-vl-7b-instruct"
-LM_STUDIO_MODEL = "qwen2.5-vl-3b-instruct"
+LM_STUDIO_MODEL = "qwen2.5-vl-7b-instruct"
+# LM_STUDIO_MODEL = "qwen2.5-vl-3b-instruct"
 LM_STUDIO_URL = "http://localhost:1234/v1/chat/completions"
 LM_STUDIO_HEALTH_URL = "http://localhost:1234/v1/models"
 
@@ -152,7 +152,7 @@ VIDEO_EXTENSIONS = [".dav", ".mp4", ".avi", ".mkv", ".mov"]
 #   True  -> actually delete videos.
 # Note: the interactive menu has its own session-only toggle that starts
 # from this value on every fresh launch. See src/cli.py.
-# Mode 4 (target match) is flag-only and never deletes — this switch has
+# Mode 5 (target match) is flag-only and never deletes — this switch has
 # no effect in that mode.
 DELETE_FILES = False
 
@@ -197,9 +197,9 @@ MODEL_PATH = next((p for p in _MODEL_CANDIDATES if p.exists()), None)
 
 
 # =============================================================================
-# FACE RECOGNITION (MODE 4)
+# FACE RECOGNITION (MODE 5)
 # =============================================================================
-# Used by src/face.py and the pipeline for Mode 4 face matching.
+# Used by src/face.py and the pipeline for Mode 5 face matching.
 
 # Cosine similarity threshold for declaring a face match — this is the BASE
 # threshold that applies to large, clear faces. For smaller faces, see the
@@ -241,22 +241,16 @@ FACE_DETECTION_THRESHOLD = 0.5
 # 1280x1280: ~4x slower, marginal gain over 1024
 FACE_DET_SIZE = (1024, 1024)
 
-# SCRFD detection size for REFERENCE PHOTOS. Hand-curated photos have
-# larger, clearer faces, so the smaller 640 size is more reliable —
-# empirical testing shows SCRFD at 1024 occasionally misses clear faces
-# that 640 catches. References are embedded once per session, so this
-# costs nothing in runtime.
-REFERENCE_DET_SIZE = (640, 640)
 
 # Minimum face short-edge size in pixels for a face to be considered
 # usable. Below this, ArcFace accuracy degrades sharply. Faces smaller
-# than this are still embedded and compared (using the minimum effective
-# threshold), but their scores are less reliable.
+# than this are embedded and compared with the same flat threshold, but
+# their scores are less reliable.
 MIN_FACE_SIZE_PX = 25
 
 
 # =============================================================================
-# HAIR COLOR MATCHING (MODE 4, SECONDARY FLAG + CSV LOGGING)
+# HAIR COLOR MATCHING (MODE 5, SECONDARY FLAG + CSV LOGGING)
 # =============================================================================
 # Two features live in this section. Both are ACTIVE:
 #
@@ -271,7 +265,7 @@ MIN_FACE_SIZE_PX = 25
 #      in the "target_found_hair" bucket. This is a SEPARATE, lower-
 #      confidence bucket from face matches.
 #
-# Both features run only in Mode 4. Both are flag-only; nothing is ever
+# Both features run only in Mode 5. Both are flag-only; nothing is ever
 # deleted based on hair.
 #
 # The threshold is generous because hair is a weak signal (warm-toned walls
@@ -282,7 +276,7 @@ MIN_FACE_SIZE_PX = 25
 # --- Feature 1: CSV logging ---
 
 # Master switch for hair logging and hair-based flagging.
-# If False, Mode 4 behaves exactly as before (face only, no hair_stats.csv).
+# If False, Mode 5 behaves exactly as before (face only, no hair_stats.csv).
 HAIR_LOG_ENABLED = True
 
 # Head region = top N% of the YOLO person bounding box. 0.30 covers the

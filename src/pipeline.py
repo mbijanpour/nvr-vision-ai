@@ -3,47 +3,47 @@
 Two-stage pipeline per video + folder discovery.
 ================================================================================
 
-Five modes:
-  - check_video_person()      : returns True / False / None
+Six modes (authoritative numbering lives in MODES, src/cli.py):
+  - check_video_person()      : Mode 1, True / False / None
                                 (YOLO + Qwen confirmation; optionally saves
                                  a person crop per confirmed video)
-  - check_video_person_yolo() : returns True / False / None
+  - check_video_person_yolo() : Mode 2, True / False / None
                                 (YOLO only; no LM Studio; optionally saves
                                  a person crop per detected video)
-  - check_video_gender()      : returns "female" / "male" / "empty" / None
-  - check_video_male()        : returns "male" / "female" / "empty" / None
-  - check_video_face_target() : returns one of:
+  - check_video_male()        : Mode 3, "male" / "female" / "empty" / None
+  - check_video_gender()      : Mode 4, "female" / "male" / "empty" / None
+  - check_video_face_target() : Mode 5, one of:
         "target_found"      — face match (high confidence)
         "target_found_hair" — hair match only (medium confidence)
         "no_target"         — person detected, nothing matched
         "empty"             — no person detected
         None                — analysis error (caller keeps the file)
+  - check_video_face_capture(): Mode F, "faces_found" / "empty" / None
 
 Each mode uses its own frame-sampling config from config/settings.py:
   - Person modes: FRAME_CONFIG_PERSON  (1024px, 3s interval)
   - Gender modes: FRAME_CONFIG_GENDER  (768px, 4s interval)
-  - Target mode : FRAME_CONFIG_FACE    (1920px, 4s interval)
+  - Face modes  : FRAME_CONFIG_FACE    (1920px, 2s interval)
 
 Mode 1 (YOLO + Qwen) optionally saves a snippet of the confirmed human
 to a per-run directory under logs/person_matches/run_YYYYMMDD_HHMMSS/.
 
-Mode 5 (YOLO only) optionally saves a snippet of the detected human to
+Mode 2 (YOLO only) optionally saves a snippet of the detected human to
 logs/yolo_person_matches/run_YYYYMMDD_HHMMSS/. Same crop format and
 naming as mode 1, different directory — so you can compare the two
 side by side to see where YOLO alone disagrees with YOLO + Qwen.
 
-Mode 4 does not use Qwen. It uses YOLO for person detection and
+Mode 5 does not use Qwen. It uses YOLO for person detection and
 InsightFace for face recognition. LM Studio is not required.
 
-Mode 4 has two-tier output:
-  - Face match short-circuits — the moment a face crosses the size-scaled
-    threshold, the video is flagged as "target_found" and scanning stops.
-  - Hair match does NOT short-circuit — a hair signal alone is weaker, so
-    we count how many frames have a hair match and only flag the whole
-    video at the end if the count reaches HAIR_MATCH_MIN_FRAMES.
-    NOTE: the hair tier is currently disabled via HAIR_MATCH_THRESHOLD > 1.0
-    in config/settings.py. The code path exists but is unreachable. CSV
-    logging (hair_stats.csv) continues to work independently.
+Mode 5 is flag-only and never deletes, and its face match short-circuits:
+the moment a face crosses KNOWN_FACE_THRESHOLD, the video is flagged as
+"target_found" and scanning stops. The hair tier does NOT short-circuit —
+a hair signal alone is weaker, so we count how many frames have a hair
+match and only flag the whole video at the end if the count reaches
+HAIR_MATCH_MIN_FRAMES. NOTE: the hair tier is disabled via
+HAIR_MATCH_THRESHOLD = 1.01 in config/settings.py. The code path exists but
+is unreachable. CSV logging (hair_stats.csv) continues to work.
 ================================================================================
 """
 
@@ -72,8 +72,6 @@ from src.banner import C, cprint
 from src.detectors.person import yolo_detect_person
 from src.face import (
     load_face_detector,
-    match_person,
-    effective_threshold,
     match_known_face,
     RecognitionCache,
 )
@@ -115,7 +113,7 @@ def _crop_person(frame_bgr, box, pad_top_pct=0.05):
 
     Adds a small top pad because heads are often near or at the top
     edge of the YOLO box, which improves downstream face detection and
-    gives mode 1/5 crops a bit of headroom for visual clarity.
+    gives mode 1/2 crops a bit of headroom for visual clarity.
 
     Args:
         frame_bgr    : BGR frame as a numpy array
@@ -141,9 +139,9 @@ def _save_person_crop(pil_image, box, matches_dir, video_stem, frame_idx, conf):
     """
     Save the highest-confidence person crop from a frame as a JPEG.
 
-    Used by modes 1 and 5 to log the human found by YOLO (and, in mode 1,
+    Used by modes 1 and 2 to log the human found by YOLO (and, in mode 1,
     confirmed by Qwen). The filename encodes the video, frame index, and
-    YOLO confidence, mirroring the naming pattern mode 4 uses for its
+    YOLO confidence, mirroring the naming pattern mode 5 uses for its
     face and hair crops.
 
     Best-effort: any error is logged as a warning and does not abort
@@ -292,7 +290,7 @@ def check_video_person(video_path, yolo_model, matches_dir=None):
 
 
 # =============================================================================
-# Mode 5 — Person detection (YOLO only)
+# Mode 2 — Person detection (YOLO only)
 # =============================================================================
 
 @_release_memory_after_video
@@ -507,7 +505,7 @@ def check_video_male(video_path, yolo_model):
 
 
 # =============================================================================
-# Mode 4 — Target match (face OR hair, flag-only, never deletes)
+# Mode 5 — Target match (face OR hair, flag-only, never deletes)
 # =============================================================================
 
 def _save_match_crop(crop_bgr, matches_dir, filename, label):
@@ -804,6 +802,7 @@ def _check_video_face_target_impl(video_path, yolo_model, face_db,
     return "no_target"
 
 
+@_release_memory_after_video
 def check_video_face_target(video_path, yolo_model, face_db,
                             face_detector=None, arcface_model=None,
                             threshold=KNOWN_FACE_THRESHOLD, matches_dir=None,
@@ -811,23 +810,22 @@ def check_video_face_target(video_path, yolo_model, face_db,
     """
     Mode 5 entry point: known-face matching with hair-colour fallback.
 
-    Thin wrapper around the frame loop so that GPU/Python memory is released
-    exactly once per video, including on the early "target_found" return.
+    Thin wrapper around the frame loop; the decorator releases GPU/Python
+    memory exactly once per video, including on the early "target_found"
+    return.
     """
-    try:
-        return _check_video_face_target_impl(
-            video_path, yolo_model, face_db,
-            face_detector=face_detector,
-            arcface_model=arcface_model,
-            threshold=threshold,
-            matches_dir=matches_dir,
-            hair_signatures=hair_signatures,
-            hair_log=hair_log,
-        )
-    finally:
-        _release_video_memory(Path(video_path).name)
+    return _check_video_face_target_impl(
+        video_path, yolo_model, face_db,
+        face_detector=face_detector,
+        arcface_model=arcface_model,
+        threshold=threshold,
+        matches_dir=matches_dir,
+        hair_signatures=hair_signatures,
+        hair_log=hair_log,
+    )
 
 
+@_release_memory_after_video
 def check_video_face_capture(video_path, yolo_model=None, matches_dir=None):
     """
     Face Capture mode: harvest every face YOLOv8-Face can find.
@@ -872,81 +870,78 @@ def check_video_face_capture(video_path, yolo_model=None, matches_dir=None):
     frame_count = 0
     faces_saved = 0
 
-    try:
-        for frame_idx, jpeg_bytes in enumerate(
-            stream_frames(video_path, num_frames, interval, width), 1
-        ):
-            frame_count += 1
-            stats.frames_extracted += 1
-            tag = f"Frame {frame_idx}/{num_frames}"
+    for frame_idx, jpeg_bytes in enumerate(
+        stream_frames(video_path, num_frames, interval, width), 1
+    ):
+        frame_count += 1
+        stats.frames_extracted += 1
+        tag = f"Frame {frame_idx}/{num_frames}"
 
+        try:
+            pil_image = Image.open(io.BytesIO(jpeg_bytes)).convert("RGB")
+        except Exception as e:
+            cprint(f"    {tag}: decode error: {e}", C.RED)
+            continue
+
+        frame_bgr = np.array(pil_image)[:, :, ::-1]
+
+        try:
+            t0 = time.perf_counter()
             try:
-                pil_image = Image.open(io.BytesIO(jpeg_bytes)).convert("RGB")
-            except Exception as e:
-                cprint(f"    {tag}: decode error: {e}", C.RED)
+                results = face_model(
+                    pil_image, conf=FACE_YOLO_CONF_THRESHOLD, verbose=False
+                )[0]
+            finally:
+                # Mode F calls the detector directly, so this is the only
+                # place its latency is recorded for the dashboard KPI.
+                stats.face_yolo_time += (time.perf_counter() - t0)
+                stats.face_yolo_frames += 1
+        except Exception as e:
+            cprint(f"    {tag}: face detection error: {e}", C.RED)
+            continue
+
+        if results.boxes is None or len(results.boxes) == 0:
+            cprint(f"    {tag}: no face", C.DIM)
+            continue
+
+        boxes = results.boxes
+        xyxy = boxes.xyxy.cpu().numpy()
+        confs = boxes.conf.cpu().numpy()
+
+        h, w = frame_bgr.shape[:2]
+        found_here = 0
+        for box_idx, (box, conf) in enumerate(zip(xyxy, confs), 1):
+            x1, y1, x2, y2 = [int(round(float(v))) for v in box[:4]]
+            x1 = max(0, min(w - 1, x1))
+            y1 = max(0, min(h - 1, y1))
+            x2 = max(x1 + 1, min(w, int(x2)))
+            y2 = max(y1 + 1, min(h, int(y2)))
+            crop = frame_bgr[y1:y2, x1:x2]
+            if crop is None or crop.size == 0:
                 continue
 
-            frame_bgr = np.array(pil_image)[:, :, ::-1]
+            _save_match_crop(
+                crop, matches_dir,
+                f"{video_stem}__f{frame_idx}__face{box_idx}"
+                f"__conf{float(conf):.2f}.jpg",
+                label="face",
+            )
+            faces_saved += 1
+            found_here += 1
 
-            try:
-                t0 = time.perf_counter()
-                try:
-                    results = face_model(
-                        pil_image, conf=FACE_YOLO_CONF_THRESHOLD, verbose=False
-                    )[0]
-                finally:
-                    # Mode F calls the detector directly, so this is the only
-                    # place its latency is recorded for the dashboard KPI.
-                    stats.face_yolo_time += (time.perf_counter() - t0)
-                    stats.face_yolo_frames += 1
-            except Exception as e:
-                cprint(f"    {tag}: face detection error: {e}", C.RED)
-                continue
+        cprint(f"    {tag}: {found_here} face(s) saved", C.BRIGHT_CYAN)
 
-            if results.boxes is None or len(results.boxes) == 0:
-                cprint(f"    {tag}: no face", C.DIM)
-                continue
+    if frame_count == 0:
+        cprint("    No frames could be streamed.", C.YELLOW)
+        return None
 
-            boxes = results.boxes
-            xyxy = boxes.xyxy.cpu().numpy()
-            confs = boxes.conf.cpu().numpy()
+    if faces_saved == 0:
+        cprint("    No faces detected in any sampled frame.", C.DIM)
+        return "empty"
 
-            h, w = frame_bgr.shape[:2]
-            found_here = 0
-            for box_idx, (box, conf) in enumerate(zip(xyxy, confs), 1):
-                x1, y1, x2, y2 = [int(round(float(v))) for v in box[:4]]
-                x1 = max(0, min(w - 1, x1))
-                y1 = max(0, min(h - 1, y1))
-                x2 = max(x1 + 1, min(w, int(x2)))
-                y2 = max(y1 + 1, min(h, int(y2)))
-                crop = frame_bgr[y1:y2, x1:x2]
-                if crop is None or crop.size == 0:
-                    continue
-
-                _save_match_crop(
-                    crop, matches_dir,
-                    f"{video_stem}__f{frame_idx}__face{box_idx}"
-                    f"__conf{float(conf):.2f}.jpg",
-                    label="face",
-                )
-                faces_saved += 1
-                found_here += 1
-
-            cprint(f"    {tag}: {found_here} face(s) saved", C.BRIGHT_CYAN)
-
-        if frame_count == 0:
-            cprint("    No frames could be streamed.", C.YELLOW)
-            return None
-
-        if faces_saved == 0:
-            cprint("    No faces detected in any sampled frame.", C.DIM)
-            return "empty"
-
-        cprint(f"    Saved {faces_saved} face crop(s) for {video_stem}",
-               C.BRIGHT_GREEN, bold=True)
-        return "faces_found"
-    finally:
-        _release_video_memory(Path(video_path).name)
+    cprint(f"    Saved {faces_saved} face crop(s) for {video_stem}",
+           C.BRIGHT_GREEN, bold=True)
+    return "faces_found"
 
 
 # =============================================================================

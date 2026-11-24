@@ -25,9 +25,9 @@ Everything runs on your machine. No cloud services, no API keys, and no external
 
 - **24/7 Live NVR Monitoring**: Connects to 32+ channel Dahua NVRs. Uses the NVR's native motion detection API to trigger AI snapshots, minimizing network bandwidth and GPU usage.
 - **Live WebRTC Dashboard**: A Streamlit interface to start/stop the background AI service, view live RTSP streams with bounding boxes, and browse motion alerts.
-- **5 Batch Processing Modes**: Sort local folders of CCTV footage based on specific criteria (Person, Female, Male, Target Match, YOLO-only).
+- **6 Batch Processing Modes**: Sort local folders of CCTV footage: Person (YOLO+Qwen), Person (YOLO-only), Male, Female, Face Recognition, and Face Capture.
 - **Two-Stage VLM Pipeline**: YOLO pre-filters frames, and Qwen (3B or 7B) confirms complex queries, saving expensive vision-token generation for frames that actually contain people.
-- **Target Match (Face + Hair)**: Uses InsightFace for high-confidence face matching and HSV color analysis for medium-confidence hair matching. Flag-only.
+- **Face Recognition (Mode 5)**: Uses InsightFace for high-confidence face matching and HSV color analysis for medium-confidence hair matching. Flag-only; the hair tier is disabled by default (`HAIR_MATCH_THRESHOLD = 1.01`).
 
 ---
 
@@ -69,7 +69,7 @@ NVR-Vision-AI/
 │   └── logo.png                   # UI branding logo
 │
 ├── models/
-│   └── yolov8n.pt                 # YOLO weights (git-ignored)
+│   └── yolov8m.pt                 # YOLO weights (git-ignored)
 │
 ├── logs/                          # (git-ignored) All generated outputs
 │   ├── alerts/                    # Live AI motion snapshots
@@ -105,11 +105,14 @@ Note: Qwen is skipped here because it is too slow for 25 FPS video.
 
 ### Batch Processing Modes
 
-1. **Person Detection**: YOLO + Qwen (keeps video if *any* human is found).
-2. **Female Detection**: YOLO + Qwen (fail-safe: if a mixed-gender group appears, the video is kept).
-3. **Male Detection**: YOLO + Qwen (same logic as female).
-4. **Target Match**: YOLO + InsightFace + Hair Analysis. Flag-only. Never deletes.
-5. **YOLO Person Only**: Fast, no LM Studio required.
+1. **Person Detection (Mode 1)**: YOLO + Qwen (keeps video if *any* human is found). Deletes empty clips when delete mode is ON.
+2. **Person Detection, YOLO Only (Mode 2)**: Fast, no LM Studio required. Deletes empty clips when delete mode is ON.
+3. **Male Detection (Mode 3)**: YOLO + Qwen. Deletes female-only and empty clips when delete mode is ON.
+4. **Female Detection (Mode 4)**: YOLO + Qwen (fail-safe: if a mixed-gender group appears, the video is kept). Deletes male-only and empty clips when delete mode is ON.
+5. **Face Recognition (Mode 5)**: YOLO + InsightFace ArcFace (+ optional hair analysis). **Flag-only. Never deletes.**
+6. **Face Capture (Mode F)**: YOLOv8-Face on full frames; saves every detected face crop for later filing into `targets/`. Capture-only, never deletes.
+
+Note: hair matching is **disabled by default** (`HAIR_MATCH_THRESHOLD = 1.01` makes the tier unreachable); only `hair_stats.csv` logging runs. Modes 5 and F never delete regardless of `DELETE_FILES`.
 
 ---
 
@@ -146,8 +149,8 @@ Note: Qwen is skipped here because it is too slow for 25 FPS video.
    ```
 
 4. **Download Models:**
-   - Place `yolov8n.pt` into the `models/` folder.
-   - InsightFace will automatically download `buffalo_l` (~280 MB) on the first mode-4 run.
+   - Place `yolov8m.pt` into the `models/` folder (or change `YOLO_MODEL_NAME`).
+   - InsightFace will automatically download `buffalo_l` (~280 MB) on the first Mode 5 or Mode F run.
 
 5. **Start LM Studio:**
    - Load `Qwen2.5-VL-3B-Instruct` (or 7B).
@@ -175,7 +178,7 @@ Open your browser to `http://localhost:8501`.
 
 **Dashboard Tabs:**
 
-- **Run Batch Pipeline**: Processes folders of videos on disk. Supports modes 1-5.
+- **Run Batch Pipeline**: Processes folders of videos on disk. Supports modes 1-5 and F.
 - **Live NVR Feed**: View real-time RTSP streams with YOLO boxes. Select NVR and Channel (1-32).
 - **Live AI Alerts**:
   - Click **Start Background AI** to launch the 24/7 motion listener.
@@ -198,12 +201,12 @@ python -m src.cli
 All batch AI tunables live in `config/settings.py`. 
 NVR credentials and IP addresses are located at the top of `services/background_ai.py`.
 
-### Model Settings (Modes 1-3)
+### Model Settings (Modes 1, 3, 4)
 
 | Setting | Default | Purpose |
 | :--- | :--- | :--- |
 | `LM_STUDIO_MODEL` | `qwen2.5-vl-3b-instruct` | Vision model ID. Change to 7B if you want higher accuracy at the cost of speed. |
-| `YOLO_MODEL_NAME` | `yolov8n.pt` | YOLO weights filename. |
+| `YOLO_MODEL_NAME` | `yolov8m.pt` | YOLO weights filename. |
 | `YOLO_CONF_THRESHOLD` | `0.35` | Minimum YOLO confidence to flag a person. |
 
 ### NVR Integration (Background AI)
@@ -225,17 +228,19 @@ Different modes have different resolution and density needs:
 
 | Mode | Config | Width | Interval |
 | :--- | :--- | :--- | :--- |
-| 1 - Person | `FRAME_CONFIG_PERSON` | 1024px | 3s |
-| 2, 3 - Gender | `FRAME_CONFIG_GENDER` | 768px | 4s |
-| 4 - Target | `FRAME_CONFIG_FACE` | 1920px | 4s |
+| 1 - Person (YOLO+Qwen) | `FRAME_CONFIG_PERSON` | 1024px | 3s |
+| 2 - Person (YOLO only) | `FRAME_CONFIG_PERSON` | 1024px | 3s |
+| 3, 4 - Male/Female | `FRAME_CONFIG_GENDER` | 768px | 4s |
+| 5, F - Face modes | `FRAME_CONFIG_FACE` | 1920px | 2s |
 
-### Target Mode (Face & Hair)
+### Face Recognition (Mode 5)
 
 | Setting | Default | Purpose |
 | :--- | :--- | :--- |
-| `FACE_MATCH_THRESHOLD` | `0.5` | Base cosine threshold for large faces. |
-| `SCALE_THRESHOLD_RELIEF` | `0.15` | Lowers the threshold for small faces (25px). |
-| `HAIR_MATCH_THRESHOLD` | `1.01` | Disables hair flagging (set to `0.95` to enable). |
+| `KNOWN_FACE_THRESHOLD` | `0.40` | Flat cosine threshold for a known-face match (no size scaling). |
+| `RECOGNITION_THROTTLE_FRAMES` | `5` | Max age, in frames (seconds in the background AI), of a cached identity. |
+| `FACE_CACHE_DISTANCE_PX` | `500` | Max person-centroid movement that still reuses a cached identity. |
+| `HAIR_MATCH_THRESHOLD` | `1.01` | Disables hair flagging (values <= 1.0 would enable the currently unreachable tier). |
 
 ---
 
@@ -243,7 +248,7 @@ Different modes have different resolution and density needs:
 
 - `logs/alerts/`: Contains `.jpg` snapshots of confirmed persons from the Background AI, plus `latest_inspection.jpg` (for the live UI frame) and `background_ai_console.log`.
 - `logs/run_logs/`: Contains `.log` (terminal transcript) and `.json` (structured data) for every batch run.
-- `logs/matches/`: Contains `.jpg` crops of target matches for Mode 4.
+- `logs/matches/`: Contains `.jpg` crops of target matches for Mode 5.
 - `logs/gender_person_matches/`: Contains crops for genders if run via the dashboard.
 
 ---
@@ -253,7 +258,7 @@ Different modes have different resolution and density needs:
 | Symptom | Fix |
 | :--- | :--- |
 | `ImportError: cannot import name 'check_video_person'` | You have a circular import or ran the script from the wrong directory. Ensure you run `streamlit run dashboard/app.py` from the project root. |
-| `ERROR: Cannot reach LM Studio` | Start the server in LM Studio's Local Server tab. Modes 1-3 need it; mode 4 doesn't. |
+| `ERROR: Cannot reach LM Studio` | Start the server in LM Studio's Local Server tab. Modes 1, 3 and 4 need it; Modes 2, 5 and F do not. |
 | Video feed doesn't appear in Live Feed | Make sure the WebRTC browser prompt for webcam access is accepted. (The dashboard ignores the webcam feed and replaces it with the NVR stream). |
 | NVR returns "Stream timeout" | Ensure TCP is forced (handled automatically in `app.py` via `OPENCV_FFMPEG_CAPTURE_OPTIONS`). |
 | Password fails in RTSP URL | Passwords with `@` symbols must be URL-encoded to `%40` in the URL. This is handled in the dashboard but not in the standalone scripts. |
@@ -264,7 +269,8 @@ Different modes have different resolution and density needs:
 
 ## Safety Philosophy
 
-- **Mode 4 is Flag-Only**: Target matching never deletes files. It only flags them for human review.
+- **Mode 5 is Flag-Only**: Face recognition never deletes files; it only flags them for human review. Mode F (Face Capture) only writes crops.
+- **Deletion Only in Modes 1-4**: `DELETE_FILES` can remove videos only in Modes 1-4, and only for the buckets those modes classify as removable. Modes 5 and F are always non-destructive.
 - **Fail-Safe Defaults**: If the VLM crashes, times out, or fails to respond, the video is *kept* (never deleted).
 - **Session-Only Deletion**: The `DELETE_FILES` toggle in the dashboard and CLI resets to `False` on every restart. You cannot accidentally carry a "delete enabled" state into a new session.
 

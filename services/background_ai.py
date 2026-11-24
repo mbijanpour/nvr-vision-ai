@@ -83,8 +83,10 @@ motion_queue = queue.Queue(maxsize=100)
 active_cameras = set()
 active_cameras_lock = threading.Lock()
 
-# Keep track of the last alert time for each camera to prevent spamming
+# Keep track of the last alert time for each camera to prevent spamming.
+# Written from several worker threads (one per camera), so guard it.
 last_alert_time = {}
+last_alert_time_lock = threading.Lock()
 
 def get_snapshot(nvr_ip, channel):
     """Fetches a single JPEG snapshot from the NVR."""
@@ -150,7 +152,9 @@ def process_motion_event(nvr_ip, channel, yolo_model, face_db=None,
     try:
         # 2. DEBOUNCE: Skip if we just alerted for this camera recently
         now = time.time()
-        if cam_key in last_alert_time and (now - last_alert_time[cam_key]) < DEBOUNCE_SECONDS:
+        with last_alert_time_lock:
+            last_seen = last_alert_time.get(cam_key)
+        if last_seen is not None and (now - last_seen) < DEBOUNCE_SECONDS:
             return
         
         # 3. Grab Snapshot
@@ -261,7 +265,8 @@ def process_motion_event(nvr_ip, channel, yolo_model, face_db=None,
                         f"KNOWN_{safe_name}_{nvr_ip}_Ch{channel:02d}_{alert_ts}.jpg")
             try:
                 pil_image.save(filename, quality=90)
-                last_alert_time[cam_key] = now
+                with last_alert_time_lock:
+                    last_alert_time[cam_key] = now
                 cprint(f"    [{nvr_ip} Ch{channel}] KNOWN FACE: {matched_name} "
                        f"(sim {face_score:.3f}, face {face_size}px) "
                        f"-> Qwen skipped", C.BRIGHT_GREEN, bold=True)
@@ -278,11 +283,16 @@ def process_motion_event(nvr_ip, channel, yolo_model, face_db=None,
         
         # 7. Run Qwen for the unknown path
         is_confirmed = True
+        vlm_error = False
         if USE_QWEN:
             result, qwen_time = qwen_confirm_person(jpeg_bytes)
             if result is None:
-                cprint(f"    [{nvr_ip} Ch{channel}] Qwen error, skipping.", C.RED)
-                is_confirmed = False
+                # LM Studio offline/timeout: keep the evidence like the batch
+                # pipeline does, but flag it so the alert is not mistaken for a
+                # confirmed detection.
+                vlm_error = True
+                cprint(f"    [{nvr_ip} Ch{channel}] Qwen error - saving alert as "
+                       f"UNKNOWN (fail-safe)", C.YELLOW, bold=True)
             elif not result:
                 cprint(f"    [{nvr_ip} Ch{channel}] Qwen says NO (ignored, {qwen_time:.2f}s)", C.YELLOW)
                 is_confirmed = False
@@ -291,10 +301,12 @@ def process_motion_event(nvr_ip, channel, yolo_model, face_db=None,
         
         # 8. Save the UNKNOWN alert
         if is_confirmed:
-            filename = ALERTS_DIR / f"UNKNOWN_{nvr_ip}_Ch{channel:02d}_{alert_ts}.jpg"
+            suffix = "_vlm_error" if vlm_error else ""
+            filename = ALERTS_DIR / f"UNKNOWN_{nvr_ip}_Ch{channel:02d}_{alert_ts}{suffix}.jpg"
             try:
                 pil_image.save(filename, quality=90)
-                last_alert_time[cam_key] = now
+                with last_alert_time_lock:
+                    last_alert_time[cam_key] = now
                 cprint(f"    [!] ALERT SAVED: {filename.name}", C.BRIGHT_RED, bold=True)
             except Exception as e:
                 cprint(f"    [{nvr_ip} Ch{channel}] Could not save UNKNOWN alert: "

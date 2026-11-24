@@ -932,6 +932,12 @@ IMAGE_EXTENSIONS = (".jpg", ".jpeg", ".png", ".webp", ".bmp")
 # =============================================================================
 # SESSION STATE
 # =============================================================================
+# The delete toggle must start from the value the process booted with, not
+# from settings.DELETE_FILES: apply_runtime_settings() rewrites that attribute
+# on every rerun, so re-reading it would leak one browser session's LIVE DELETE
+# choice into the next session.
+_STARTUP_DELETE_FILES = bool(settings.DELETE_FILES)
+
 if "log_lines" not in st.session_state: st.session_state.log_lines = []
 if "folder_path" not in st.session_state: st.session_state.folder_path = str(cli._load_last_folder() or "")
 if "selected_run_json_name" not in st.session_state: st.session_state.selected_run_json_name = None
@@ -951,6 +957,8 @@ if "playback_end_time" not in st.session_state: st.session_state.playback_end_ti
 if "lm_status_cache" not in st.session_state: st.session_state.lm_status_cache = None
 if "vlm_status_cache" not in st.session_state:
     st.session_state.vlm_status_cache = {"model": None, "ok": None, "msg": "Not checked yet."}
+if "delete_files_toggle" not in st.session_state:
+    st.session_state.delete_files_toggle = _STARTUP_DELETE_FILES
 
 # =============================================================================
 # LIVE RTSP PROCESSOR
@@ -1172,7 +1180,7 @@ with st.sidebar:
     # the DB section, because REBUILD FACE DATABASE must know which weights it
     # is about to use. On the rerun triggered by a change, session_state
     # already carries the new selection, so the rebuild always sees it.
-    face_yolo_options = ["yolov8n-face.pt", "yolov8m-face.pt", "yolov8l-face.pt"]
+    face_yolo_options = list(settings.FACE_YOLO_MODELS)
     face_model_choice = st.session_state.get("face_model_select", settings.FACE_YOLO_MODEL_NAME)
     if face_model_choice not in face_yolo_options: face_yolo_options.append(face_model_choice)
     face_weights_path = settings.resolve_face_model_path(face_model_choice)
@@ -1219,7 +1227,7 @@ with st.sidebar:
     # SECTION 3: SAFETY & FILE MANAGEMENT
     # -------------------------------------------------------------------------
     with st.expander("SAFETY & FILE MANAGEMENT", expanded=False):
-        delete_files_toggle = st.toggle("Delete Flagged Videos (DELETE_FILES)", value=bool(settings.DELETE_FILES))
+        delete_files_toggle = st.toggle("Delete Flagged Videos (DELETE_FILES)", key="delete_files_toggle")
         clear_gallery_on_run = st.toggle("Clear Previous Snapshots on New Run", value=True)
         if delete_files_toggle and selected_mode_key not in ("5", "F"): st.markdown('<div class="delete-warning">LIVE DELETE ACTIVE: Videos without the target will be permanently deleted!</div>', unsafe_allow_html=True)
         else: st.markdown('<div class="safe-badge">SAFE MODE (DRY-RUN): No video files will be deleted.</div>', unsafe_allow_html=True)
@@ -1632,7 +1640,7 @@ with tab_run:
                 run_payload = {
                     "started_at": start_dt.isoformat(), "ended_at": datetime.fromtimestamp(end_ts).isoformat(),
                     "mode": selected_mode_key, "folder": str(folder_path_obj),
-                    "delete_mode": bool(settings.DELETE_FILES) if not active_mode_meta["needs_target"] else False,
+                    "delete_mode": False if cli._mode_never_deletes(active_mode_meta) else bool(delete_files_toggle),
                     "qwen_model": settings.LM_STUDIO_MODEL if active_mode_meta["needs_qwen"] else None,
                     "yolo_model": yolo_model_choice, "frame_config": dict(active_mode_meta["frame_config"]),
                     "total_videos": total_vids, "buckets": buckets, "wall_clock_seconds": end_ts - start_ts,
@@ -1901,23 +1909,27 @@ with tab_inspector:
             with st.spinner(f"Streaming frames from {chosen_vid.name} at {cfg_width}px width..."):
                 dur = video.get_video_duration(chosen_vid)
                 frame_cfg = active_mode_meta["frame_config"]
-                num_frames, interval = pipeline._compute_frame_plan(dur, frame_cfg)
-                st.write(f"**Duration:** `{dur:.1f}s` · **Planned Frames:** `{num_frames}` (every `{interval:.1f}s` at `{frame_cfg['width']}px` width)")
-                
-                yolo_model = load_selected_yolo_model(yolo_model_choice)
-                frames_grid = st.columns(3); total_detections = 0
-                
-                for idx, jpeg_bytes in enumerate(video.stream_frames(chosen_vid, num_frames, interval, frame_cfg["width"])):
-                    pil_frame = Image.open(io.BytesIO(jpeg_bytes)).convert("RGB")
-                    person_found, conf, elapsed, best_box = person_detector.yolo_detect_person(pil_frame, yolo_model)
-                    
-                    dets_for_draw = []
-                    if person_found and best_box is not None: dets_for_draw.append({"box": best_box, "conf": float(conf)})
-                    num_dets = len(dets_for_draw); total_detections += num_dets
-                    
-                    boxed = draw_yolo_boxes(pil_frame, dets_for_draw)
-                    with frames_grid[idx % 3]: st.image(boxed, caption=f"Frame {idx + 1} (~{idx * interval:.1f}s) | {pil_frame.width}x{pil_frame.height}px — {num_dets} person(s)", width="stretch")
-                st.success(f"Inspection complete for `{chosen_vid.name}`: detected {total_detections} person(s) across {num_frames} sampled frame(s).")
+                plan = pipeline._compute_frame_plan(dur, frame_cfg) if dur is not None else None
+                if dur is None or plan is None:
+                    st.error(f"Could not read `{chosen_vid.name}`. FFmpeg/ffprobe may be missing, or the file is not a supported video. No analysis was run.")
+                else:
+                    num_frames, interval = plan
+                    st.write(f"**Duration:** `{dur:.1f}s` · **Planned Frames:** `{num_frames}` (every `{interval:.1f}s` at `{frame_cfg['width']}px` width)")
+
+                    yolo_model = load_selected_yolo_model(yolo_model_choice)
+                    frames_grid = st.columns(3); total_detections = 0
+
+                    for idx, jpeg_bytes in enumerate(video.stream_frames(chosen_vid, num_frames, interval, frame_cfg["width"])):
+                        pil_frame = Image.open(io.BytesIO(jpeg_bytes)).convert("RGB")
+                        person_found, conf, elapsed, best_box = person_detector.yolo_detect_person(pil_frame, yolo_model)
+
+                        dets_for_draw = []
+                        if person_found and best_box is not None: dets_for_draw.append({"box": best_box, "conf": float(conf)})
+                        num_dets = len(dets_for_draw); total_detections += num_dets
+
+                        boxed = draw_yolo_boxes(pil_frame, dets_for_draw)
+                        with frames_grid[idx % 3]: st.image(boxed, caption=f"Frame {idx + 1} (~{idx * interval:.1f}s) | {pil_frame.width}x{pil_frame.height}px — {num_dets} person(s)", width="stretch")
+                    st.success(f"Inspection complete for `{chosen_vid.name}`: detected {total_detections} person(s) across {num_frames} sampled frame(s).")
 
 # -----------------------------------------------------------------------------
 # TAB 7: NVR PLAYBACK & ANALYSIS

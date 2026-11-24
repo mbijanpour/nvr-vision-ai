@@ -62,18 +62,23 @@ def _person_images(person_dir: Path) -> list[Path]:
 def _embed_image(path: Path, face_detector, arcface_model) -> np.ndarray | None:
     try:
         image = Image.open(path).convert("RGB")
-    except Exception:
+    except Exception as exc:
+        print(f"[WARN] Could not open reference image {path.name}: {exc}")
         return None
     bgr = np.array(image)[:, :, ::-1]
     try:
-        bbox, face_size = _largest_face_box(face_detector, bgr)
+        bbox, face_size, _ = _largest_face_box(face_detector, bgr)
         if bbox is None or face_size <= 0:
             return None
         crop = _face_crop_with_margin(bgr, bbox)
         if crop is None or crop.size == 0:
             return None
         embedding = _face_embedding(arcface_model, crop)
-    except Exception:
+    except Exception as exc:
+        # A missing face is reported above via bbox/embedding, so anything
+        # reaching here is a real bug (shape mismatch, model failure). Log it
+        # instead of silently reporting "no face detected".
+        print(f"[WARN] Face embedding failed for {path.name}: {exc}")
         return None
     if embedding is None:
         return None

@@ -10,6 +10,7 @@ where the script is run from.
 ================================================================================
 """
 
+import shutil
 import subprocess
 
 
@@ -21,8 +22,10 @@ def get_video_duration(video_path):
         video_path (str): Full path to the video file.
 
     Returns:
-        float: Duration in seconds, or None if ffprobe fails.
+        float: Duration in seconds, or None if ffprobe is missing or fails.
     """
+    if shutil.which("ffprobe") is None:
+        return None
     try:
         result = subprocess.run(
             [
@@ -63,6 +66,11 @@ def stream_frames(video_path, num_frames, interval, width):
     """
     # fps=1/{interval} -> one frame every `interval` seconds
     # scale={width}:-2 -> resize to width, height rounded to nearest even
+    if shutil.which("ffmpeg") is None:
+        raise RuntimeError(
+            "FFmpeg was not found on PATH. Install FFmpeg (https://www.gyan.dev/ffmpeg/builds/) "
+            "and ensure both ffmpeg and ffprobe are available."
+        )
     vf = f"fps=1/{interval},scale={width}:-2"
 
     command = [

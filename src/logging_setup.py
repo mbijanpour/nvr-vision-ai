@@ -1,4 +1,4 @@
-"""
+r"""
 ================================================================================
 Per-run file logging.
 ================================================================================
@@ -10,7 +10,7 @@ Layout (three top-level directories under logs/):
 
     logs\
     ├── last_folder\               Remembered folder path (.last_folder)
-    ├── matches\                   Mode 4 match crops, one subfolder per run
+    ├── matches\                   Mode 5 match crops, one subfolder per run
     └── run_logs\                  THIS MODULE writes here
         ├── run_YYYYMMDD_HHMMSS.log
         └── run_YYYYMMDD_HHMMSS.json

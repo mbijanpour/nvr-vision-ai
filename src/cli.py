@@ -5,23 +5,30 @@ Entry point: interactive menu-driven CLI for the CCTV pipeline.
 Run:
     python -m src.cli
 
-Modes:
-  1. Person detection    — keep videos containing any human
-                           (YOLO + Qwen confirmation; saves a crop of
-                            each confirmed human to
-                            logs/person_matches/run_YYYYMMDD_HHMMSS/)
-  2. Female detection    — keep videos containing a female
-  3. Male detection      — keep videos containing a male
-  4. Known faces match   — flag videos containing anyone from the
-                           known-faces database, by FACE (high
-                           confidence) or by HAIR (medium confidence).
-                           Flag only — never deletes.
-  5. Person detection (YOLO only)
-                         — keep videos containing any human, no LM
-                           Studio required. Faster than mode 1 but
-                           subject to YOLO false positives. Saves a
-                           crop of each detected human to
-                           logs/yolo_person_matches/run_YYYYMMDD_HHMMSS/
+Modes (see MODES in this file; this is the authoritative numbering):
+  1. Human detection    — keep videos containing any human
+                          (YOLO + Qwen confirmation; saves a crop of
+                           each confirmed human to
+                           logs/person_matches/run_YYYYMMDD_HHMMSS/)
+                          Deletes empty clips when delete mode is ON.
+  2. Human detection    — keep videos containing any human, no LM Studio
+     (YOLO only)          required. Faster than mode 1 but subject to YOLO
+                          false positives. Saves a crop of each detected
+                          human to logs/yolo_person_matches/run_*/.
+                          Deletes empty clips when delete mode is ON.
+  3. Male detection     — keep videos containing a male.
+                          Deletes female-only and empty clips when delete
+                          mode is ON.
+  4. Female detection   — keep videos containing a female.
+                          Deletes male-only and empty clips when delete
+                          mode is ON.
+  5. Known faces match  — flag videos containing anyone from the
+                          known-faces database, by FACE (high
+                          confidence) or by HAIR (medium confidence).
+                          Flag only — never deletes.
+  F. Face capture       — save every detected face as a crop for later
+                          filing into targets/. Capture only — never
+                          deletes.
 
 Startup only verifies the YOLO model file exists and prints the menu.
 Expensive resources are loaded lazily, on first use:
@@ -31,16 +38,16 @@ Expensive resources are loaded lazily, on first use:
   - YOLO model         : loaded when any mode is selected. Cached after
                           first load.
   - Face models        : YOLOv8-Face (detection) and InsightFace ArcFace
-                          (embeddings) are loaded once, in Mode 4 only.
+                          (embeddings) are loaded once, in Mode 5 and Mode F.
 
-Modes 1 and 5 save human crops to logs/person_matches/run_*/ and
+Modes 1 and 2 save human crops to logs/person_matches/run_*/ and
 logs/yolo_person_matches/run_*/ respectively — the different
 subdirectories let you compare Qwen-confirmed vs YOLO-only detections
-side by side. Mode 4 saves face/hair crops to logs/matches/run_*/ and
+side by side. Mode 5 saves face/hair crops to logs/matches/run_*/ and
 is the only mode that writes hair_stats.csv or has two confidence tiers.
 
 The folder path is always prompted after the mode is selected. No path is
-accepted at the command line. Mode 4 reads its identities from the
+accepted at the command line. Mode 5 reads its identities from the
 known-faces database (logs/faces_db.pkl), so no reference photos are
 requested.
 ================================================================================
@@ -109,8 +116,8 @@ _lm_studio_ok = None
 
 # Cached models, loaded on first use and kept for the rest of the session.
 _yolo_model_cache = None          # YOLO person detector — used by every mode
-_face_detector_cache = None       # YOLOv8-Face detector (mode 4)
-_arcface_cache = None             # InsightFace ArcFace embedder (mode 4)
+_face_detector_cache = None       # YOLOv8-Face detector (mode 5)
+_arcface_cache = None             # InsightFace ArcFace embedder (mode 5)
 
 
 # =============================================================================
