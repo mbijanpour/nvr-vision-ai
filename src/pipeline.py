@@ -76,6 +76,7 @@ from src.face import (
     RecognitionCache,
 )
 from src.hair import hair_match_score
+from src.run_config import RunConfig
 from src.video import get_video_duration, stream_frames
 from src.vlm import qwen_confirm_person, qwen_classify_gender, qwen_classify_male
 
@@ -135,7 +136,8 @@ def _crop_person(frame_bgr, box, pad_top_pct=0.05):
     return frame_bgr[y1:y2, x1:x2]
 
 
-def _save_person_crop(pil_image, box, matches_dir, video_stem, frame_idx, conf):
+def _save_person_crop(pil_image, box, matches_dir, video_stem, frame_idx, conf,
+                      quality=90, log=cprint):
     """
     Save the highest-confidence person crop from a frame as a JPEG.
 
@@ -166,10 +168,10 @@ def _save_person_crop(pil_image, box, matches_dir, video_stem, frame_idx, conf):
         matches_dir.mkdir(parents=True, exist_ok=True)
         fname = f"{video_stem}__f{frame_idx}__person__conf{conf:.2f}.jpg"
         rgb = crop[:, :, ::-1]
-        Image.fromarray(rgb).save(str(matches_dir / fname), quality=90)
-        cprint(f"      Saved human crop: {fname}", C.DIM)
+        Image.fromarray(rgb).save(str(matches_dir / fname), quality=quality)
+        log(f"      Saved human crop: {fname}", C.DIM)
     except Exception as e:
-        cprint(f"      WARN: could not save human crop: {e}", C.YELLOW)
+        log(f"      WARN: could not save human crop: {e}", C.YELLOW)
 
 
 # =============================================================================
@@ -190,7 +192,9 @@ def _release_memory_after_video(pipeline_fn):
         try:
             return pipeline_fn(video_path, *args, **kwargs)
         finally:
-            _release_video_memory(Path(video_path).name)
+            run_config = kwargs.get("run_config")
+            log = run_config.log if run_config is not None else cprint
+            _release_video_memory(Path(video_path).name, log=log)
     return wrapper
 
 
@@ -199,7 +203,8 @@ def _release_memory_after_video(pipeline_fn):
 # =============================================================================
 
 @_release_memory_after_video
-def check_video_person(video_path, yolo_model, matches_dir=None):
+def check_video_person(video_path, yolo_model, matches_dir=None,
+                       run_config=None):
     """
     Person mode: does this video contain any human?
 
@@ -219,27 +224,35 @@ def check_video_person(video_path, yolo_model, matches_dir=None):
         yolo_model  : loaded YOLO model (used only to gate Qwen calls)
         matches_dir : optional directory to save the human crop into.
                       If None, no crop is saved (mode behaves as before).
+        run_config  : optional RunConfig for logging/preview/cancellation.
 
     Returns:
-        True   — at least one frame confirmed a person
-        False  — no frame produced a confirmed person
-        None   — analysis failed (caller should keep the file)
+        True        — at least one frame confirmed a person
+        False       — no frame produced a confirmed person
+        None        — analysis failed (caller should keep the file)
+        "cancelled" — stop was requested between frames
     """
+    cfg = run_config or RunConfig()
+    log = cfg.log
+
     duration = get_video_duration(video_path)
     plan = _compute_frame_plan(duration, FRAME_CONFIG_PERSON)
     if plan is None:
-        cprint("    Could not determine video duration.", C.YELLOW)
+        log("    Could not determine video duration.", C.YELLOW)
         return None
     num_frames, interval = plan
     width = FRAME_CONFIG_PERSON["width"]
 
-    cprint(f"    Duration {duration:.1f}s -> {num_frames} frames "
-           f"(every {interval:.1f}s, {width}px wide, streamed)", C.DIM)
+    log(f"    Duration {duration:.1f}s -> {num_frames} frames "
+        f"(every {interval:.1f}s, {width}px wide, streamed)", C.DIM)
 
     frame_count = 0
     for frame_idx, jpeg_bytes in enumerate(
         stream_frames(video_path, num_frames, interval, width), 1
     ):
+        if cfg.cancelled():
+            log("    Cancelled before next frame.", C.YELLOW)
+            return "cancelled"
         frame_count += 1
         stats.frames_extracted += 1
         tag = f"Frame {frame_idx}/{num_frames}"
@@ -247,44 +260,50 @@ def check_video_person(video_path, yolo_model, matches_dir=None):
         try:
             pil_image = Image.open(io.BytesIO(jpeg_bytes)).convert("RGB")
         except Exception as e:
-            cprint(f"    {tag}: decode error: {e}", C.RED)
+            log(f"    {tag}: decode error: {e}", C.RED)
             continue
 
         person_found, conf, yolo_elapsed, best_box = yolo_detect_person(
             pil_image, yolo_model
         )
 
+        detections = []
+        if person_found and best_box is not None:
+            detections = [{"box": best_box, "conf": float(conf)}]
+        cfg.emit_frame(pil_image, detections, tag)
+
         if not person_found:
-            cprint(f"    {tag}: YOLO -> no person "
-                   f"({yolo_elapsed*1000:.0f} ms)", C.DIM)
+            log(f"    {tag}: YOLO -> no person "
+                f"({yolo_elapsed*1000:.0f} ms)", C.DIM)
             continue
 
-        cprint(f"    {tag}: YOLO -> PERSON (conf {conf:.2f}, "
-               f"{yolo_elapsed*1000:.0f} ms) -> Qwen...",
-               C.BRIGHT_YELLOW, bold=True)
+        log(f"    {tag}: YOLO -> PERSON (conf {conf:.2f}, "
+            f"{yolo_elapsed*1000:.0f} ms) -> Qwen...",
+            C.BRIGHT_YELLOW, bold=True)
 
         result, qwen_elapsed = qwen_confirm_person(jpeg_bytes)
 
         if result is None:
-            cprint(f"    {tag}: Qwen error, keeping file for safety.", C.YELLOW)
+            log(f"    {tag}: Qwen error, keeping file for safety.", C.YELLOW)
             return None
 
         if result:
-            cprint(f"    {tag}: Qwen -> YES ({qwen_elapsed:.2f}s)",
-                   C.BRIGHT_GREEN, bold=True)
+            log(f"    {tag}: Qwen -> YES ({qwen_elapsed:.2f}s)",
+                C.BRIGHT_GREEN, bold=True)
 
             if matches_dir is not None and best_box is not None:
                 _save_person_crop(
                     pil_image, best_box, matches_dir,
                     Path(video_path).stem, frame_idx, conf,
+                    quality=cfg.crop_quality, log=log,
                 )
 
             return True
 
-        cprint(f"    {tag}: Qwen -> NO ({qwen_elapsed:.2f}s)", C.BRIGHT_RED)
+        log(f"    {tag}: Qwen -> NO ({qwen_elapsed:.2f}s)", C.BRIGHT_RED)
 
     if frame_count == 0:
-        cprint("    No frames could be streamed.", C.YELLOW)
+        log("    No frames could be streamed.", C.YELLOW)
         return None
     return False
 
@@ -294,7 +313,8 @@ def check_video_person(video_path, yolo_model, matches_dir=None):
 # =============================================================================
 
 @_release_memory_after_video
-def check_video_person_yolo(video_path, yolo_model, matches_dir=None):
+def check_video_person_yolo(video_path, yolo_model, matches_dir=None,
+                            run_config=None):
     """
     YOLO-only person mode: does this video contain any human?
 
@@ -313,27 +333,35 @@ def check_video_person_yolo(video_path, yolo_model, matches_dir=None):
         yolo_model  : loaded YOLO model
         matches_dir : optional directory to save the human crop into.
                       If None, no crop is saved.
+        run_config  : optional RunConfig for logging/preview/cancellation.
 
     Returns:
-        True   — at least one frame had a YOLO person detection
-        False  — no frame had any YOLO person detection
-        None   — analysis failed (caller should keep the file)
+        True        — at least one frame had a YOLO person detection
+        False       — no frame had any YOLO person detection
+        None        — analysis failed (caller should keep the file)
+        "cancelled" — stop was requested between frames
     """
+    cfg = run_config or RunConfig()
+    log = cfg.log
+
     duration = get_video_duration(video_path)
     plan = _compute_frame_plan(duration, FRAME_CONFIG_PERSON)
     if plan is None:
-        cprint("    Could not determine video duration.", C.YELLOW)
+        log("    Could not determine video duration.", C.YELLOW)
         return None
     num_frames, interval = plan
     width = FRAME_CONFIG_PERSON["width"]
 
-    cprint(f"    Duration {duration:.1f}s -> {num_frames} frames "
-           f"(every {interval:.1f}s, {width}px wide, streamed)", C.DIM)
+    log(f"    Duration {duration:.1f}s -> {num_frames} frames "
+        f"(every {interval:.1f}s, {width}px wide, streamed)", C.DIM)
 
     frame_count = 0
     for frame_idx, jpeg_bytes in enumerate(
         stream_frames(video_path, num_frames, interval, width), 1
     ):
+        if cfg.cancelled():
+            log("    Cancelled before next frame.", C.YELLOW)
+            return "cancelled"
         frame_count += 1
         stats.frames_extracted += 1
         tag = f"Frame {frame_idx}/{num_frames}"
@@ -341,32 +369,38 @@ def check_video_person_yolo(video_path, yolo_model, matches_dir=None):
         try:
             pil_image = Image.open(io.BytesIO(jpeg_bytes)).convert("RGB")
         except Exception as e:
-            cprint(f"    {tag}: decode error: {e}", C.RED)
+            log(f"    {tag}: decode error: {e}", C.RED)
             continue
 
         person_found, conf, yolo_elapsed, best_box = yolo_detect_person(
             pil_image, yolo_model
         )
 
+        detections = []
+        if person_found and best_box is not None:
+            detections = [{"box": best_box, "conf": float(conf)}]
+        cfg.emit_frame(pil_image, detections, tag)
+
         if not person_found:
-            cprint(f"    {tag}: YOLO -> no person "
-                   f"({yolo_elapsed*1000:.0f} ms)", C.DIM)
+            log(f"    {tag}: YOLO -> no person "
+                f"({yolo_elapsed*1000:.0f} ms)", C.DIM)
             continue
 
-        cprint(f"    {tag}: YOLO -> PERSON (conf {conf:.2f}, "
-               f"{yolo_elapsed*1000:.0f} ms) -- keep, stop scanning",
-               C.BRIGHT_GREEN, bold=True)
+        log(f"    {tag}: YOLO -> PERSON (conf {conf:.2f}, "
+            f"{yolo_elapsed*1000:.0f} ms) -- keep, stop scanning",
+            C.BRIGHT_GREEN, bold=True)
 
         if matches_dir is not None and best_box is not None:
             _save_person_crop(
                 pil_image, best_box, matches_dir,
                 Path(video_path).stem, frame_idx, conf,
+                quality=cfg.crop_quality, log=log,
             )
 
         return True
 
     if frame_count == 0:
-        cprint("    No frames could be streamed.", C.YELLOW)
+        log("    No frames could be streamed.", C.YELLOW)
         return None
     return False
 
@@ -376,7 +410,8 @@ def check_video_person_yolo(video_path, yolo_model, matches_dir=None):
 # =============================================================================
 
 @_release_memory_after_video
-def _check_video_gender_impl(video_path, yolo_model, target, opposite, classify_fn):
+def _check_video_gender_impl(video_path, yolo_model, target, opposite,
+                             classify_fn, run_config=None):
     """
     Shared implementation for female/male modes.
 
@@ -394,20 +429,24 @@ def _check_video_gender_impl(video_path, yolo_model, target, opposite, classify_
         target       : "female" or "male" — the gender we want to keep
         opposite     : the other gender
         classify_fn  : qwen_classify_gender or qwen_classify_male
+        run_config   : optional RunConfig for logging/preview/cancellation.
 
     Returns:
-        str or None — target | opposite | "empty" | None
+        str or None — target | opposite | "empty" | None | "cancelled"
     """
+    cfg = run_config or RunConfig()
+    log = cfg.log
+
     duration = get_video_duration(video_path)
     plan = _compute_frame_plan(duration, FRAME_CONFIG_GENDER)
     if plan is None:
-        cprint("    Could not determine video duration.", C.YELLOW)
+        log("    Could not determine video duration.", C.YELLOW)
         return None
     num_frames, interval = plan
     width = FRAME_CONFIG_GENDER["width"]
 
-    cprint(f"    Duration {duration:.1f}s -> {num_frames} frames "
-           f"(every {interval:.1f}s, {width}px wide, streamed)", C.DIM)
+    log(f"    Duration {duration:.1f}s -> {num_frames} frames "
+        f"(every {interval:.1f}s, {width}px wide, streamed)", C.DIM)
 
     frame_count = 0
     saw_opposite = False
@@ -416,6 +455,9 @@ def _check_video_gender_impl(video_path, yolo_model, target, opposite, classify_
     for frame_idx, jpeg_bytes in enumerate(
         stream_frames(video_path, num_frames, interval, width), 1
     ):
+        if cfg.cancelled():
+            log("    Cancelled before next frame.", C.YELLOW)
+            return "cancelled"
         frame_count += 1
         stats.frames_extracted += 1
         tag = f"Frame {frame_idx}/{num_frames}"
@@ -423,47 +465,50 @@ def _check_video_gender_impl(video_path, yolo_model, target, opposite, classify_
         try:
             pil_image = Image.open(io.BytesIO(jpeg_bytes)).convert("RGB")
         except Exception as e:
-            cprint(f"    {tag}: decode error: {e}", C.RED)
+            log(f"    {tag}: decode error: {e}", C.RED)
             continue
 
-        # Fourth return value (best_box) is unused here — gender modes
-        # don't save crops.
-        person_found, conf, yolo_elapsed, _ = yolo_detect_person(
+        person_found, conf, yolo_elapsed, best_box = yolo_detect_person(
             pil_image, yolo_model
         )
 
+        detections = []
+        if person_found and best_box is not None:
+            detections = [{"box": best_box, "conf": float(conf)}]
+        cfg.emit_frame(pil_image, detections, tag)
+
         if not person_found:
-            cprint(f"    {tag}: YOLO -> no person "
-                   f"({yolo_elapsed*1000:.0f} ms)", C.DIM)
+            log(f"    {tag}: YOLO -> no person "
+                f"({yolo_elapsed*1000:.0f} ms)", C.DIM)
             continue
 
-        cprint(f"    {tag}: YOLO -> PERSON (conf {conf:.2f}, "
-               f"{yolo_elapsed*1000:.0f} ms) -> Qwen...",
-               C.BRIGHT_YELLOW, bold=True)
+        log(f"    {tag}: YOLO -> PERSON (conf {conf:.2f}, "
+            f"{yolo_elapsed*1000:.0f} ms) -> Qwen...",
+            C.BRIGHT_YELLOW, bold=True)
 
         label, qwen_elapsed = classify_fn(jpeg_bytes)
 
         if label is None:
-            cprint(f"    {tag}: Qwen error -> frame ambiguous", C.YELLOW)
+            log(f"    {tag}: Qwen error -> frame ambiguous", C.YELLOW)
             saw_ambiguous = True
             continue
 
         if label.lower() == target:
-            cprint(f"    {tag}: Qwen -> {label.upper()} ({qwen_elapsed:.2f}s) "
-                   f"-- keep, stop scanning", C.BRIGHT_GREEN, bold=True)
+            log(f"    {tag}: Qwen -> {label.upper()} ({qwen_elapsed:.2f}s) "
+                f"-- keep, stop scanning", C.BRIGHT_GREEN, bold=True)
             return target
 
         if label.lower() == opposite:
-            cprint(f"    {tag}: Qwen -> {label.upper()} ({qwen_elapsed:.2f}s) "
-                   f"-- keep scanning", C.CYAN)
+            log(f"    {tag}: Qwen -> {label.upper()} ({qwen_elapsed:.2f}s) "
+                f"-- keep scanning", C.CYAN)
             saw_opposite = True
         else:  # "None"
-            cprint(f"    {tag}: Qwen -> AMBIGUOUS ({qwen_elapsed:.2f}s) "
-                   f"-- will keep for safety", C.YELLOW)
+            log(f"    {tag}: Qwen -> AMBIGUOUS ({qwen_elapsed:.2f}s) "
+                f"-- will keep for safety", C.YELLOW)
             saw_ambiguous = True
 
     if frame_count == 0:
-        cprint("    No frames could be streamed.", C.YELLOW)
+        log("    No frames could be streamed.", C.YELLOW)
         return None
     if saw_ambiguous:
         return None
@@ -472,35 +517,39 @@ def _check_video_gender_impl(video_path, yolo_model, target, opposite, classify_
     return "empty"
 
 
-def check_video_gender(video_path, yolo_model):
+def check_video_gender(video_path, yolo_model, run_config=None):
     """
     Female mode: does this video contain a female?
 
     Args:
         video_path : path to the video file
         yolo_model : loaded YOLO model
+        run_config : optional RunConfig for logging/preview/cancellation.
 
     Returns:
-        str or None — "female" (KEEP) | "male" | "empty" | None
+        str or None — "female" (KEEP) | "male" | "empty" | None | "cancelled"
     """
     return _check_video_gender_impl(
-        video_path, yolo_model, "female", "male", qwen_classify_gender
+        video_path, yolo_model, "female", "male", qwen_classify_gender,
+        run_config=run_config,
     )
 
 
-def check_video_male(video_path, yolo_model):
+def check_video_male(video_path, yolo_model, run_config=None):
     """
     Male mode: does this video contain a male?
 
     Args:
         video_path : path to the video file
         yolo_model : loaded YOLO model
+        run_config : optional RunConfig for logging/preview/cancellation.
 
     Returns:
-        str or None — "male" (KEEP) | "female" | "empty" | None
+        str or None — "male" (KEEP) | "female" | "empty" | None | "cancelled"
     """
     return _check_video_gender_impl(
-        video_path, yolo_model, "male", "female", qwen_classify_male
+        video_path, yolo_model, "male", "female", qwen_classify_male,
+        run_config=run_config,
     )
 
 
@@ -508,7 +557,8 @@ def check_video_male(video_path, yolo_model):
 # Mode 5 — Target match (face OR hair, flag-only, never deletes)
 # =============================================================================
 
-def _save_match_crop(crop_bgr, matches_dir, filename, label):
+def _save_match_crop(crop_bgr, matches_dir, filename, label, quality=90,
+                     log=cprint):
     """
     Save a BGR crop to matches_dir/<filename>. Best-effort; never raises.
 
@@ -524,9 +574,9 @@ def _save_match_crop(crop_bgr, matches_dir, filename, label):
         matches_dir = Path(matches_dir)
         matches_dir.mkdir(parents=True, exist_ok=True)
         rgb = crop_bgr[:, :, ::-1]
-        Image.fromarray(rgb).save(str(matches_dir / filename), quality=90)
+        Image.fromarray(rgb).save(str(matches_dir / filename), quality=quality)
     except Exception as e:
-        cprint(f"      WARN: could not save {label} crop: {e}", C.YELLOW)
+        log(f"      WARN: could not save {label} crop: {e}", C.YELLOW)
 
 
 # VRAM diagnostics. The 59-video benchmark died silently around video 30;
@@ -536,25 +586,25 @@ _VRAM_LOG_EVERY = 10
 _videos_released = 0
 
 
-def _log_vram(tag=""):
+def _log_vram(tag="", log=cprint):
     """Print allocated/reserved VRAM, and free CUDA blocks above the cap."""
     try:
         import torch
         if not torch.cuda.is_available():
-            cprint(f"      VRAM {tag}: CUDA not available", C.DIM)
+            log(f"      VRAM {tag}: CUDA not available", C.DIM)
             return
         gb = 1024 ** 3
         allocated = torch.cuda.memory_allocated() / gb
         reserved = torch.cuda.memory_reserved() / gb
-        cprint(f"      VRAM {tag}: allocated {allocated:.2f} GB | "
-               f"reserved {reserved:.2f} GB", C.CYAN)
+        log(f"      VRAM {tag}: allocated {allocated:.2f} GB | "
+            f"reserved {reserved:.2f} GB", C.CYAN)
         if allocated > _VRAM_WARN_GB:
-            cprint(f"      WARN: VRAM allocated {allocated:.2f} GB exceeds "
-                   f"{_VRAM_WARN_GB:.1f} GB - emptying CUDA cache",
-                   C.YELLOW, bold=True)
+            log(f"      WARN: VRAM allocated {allocated:.2f} GB exceeds "
+                f"{_VRAM_WARN_GB:.1f} GB - emptying CUDA cache",
+                C.YELLOW, bold=True)
             torch.cuda.empty_cache()
     except Exception as e:
-        cprint(f"      WARN: VRAM probe failed ({e})", C.DIM)
+        log(f"      WARN: VRAM probe failed ({e})", C.DIM)
 
 
 def reset_video_counters():
@@ -563,7 +613,7 @@ def reset_video_counters():
     _videos_released = 0
 
 
-def _release_video_memory(label=""):
+def _release_video_memory(label="", log=cprint):
     """
     Drop cached frame buffers and return GPU memory to the driver.
 
@@ -579,7 +629,8 @@ def _release_video_memory(label=""):
     _videos_released += 1
     if _videos_released % _VRAM_LOG_EVERY == 0:
         # Measured before the cleanup below, so this is the high-water mark.
-        _log_vram(f"[video {_videos_released}] after {label or 'video'}")
+        _log_vram(f"[video {_videos_released}] after {label or 'video'}",
+                  log=log)
 
     try:
         gc.collect()
@@ -592,14 +643,15 @@ def _release_video_memory(label=""):
             torch.cuda.ipc_collect()
     except Exception as e:
         if label:
-            cprint(f"      WARN: GPU cache release skipped ({e})", C.DIM)
+            log(f"      WARN: GPU cache release skipped ({e})", C.DIM)
 
 
 def _check_video_face_target_impl(video_path, yolo_model, face_db,
                                   face_detector=None, arcface_model=None,
                                   threshold=KNOWN_FACE_THRESHOLD,
                                   matches_dir=None,
-                                  hair_signatures=None, hair_log=None):
+                                  hair_signatures=None, hair_log=None,
+                                  run_config=None):
     """
     Target mode: identify a known person by face, with hair-color fallback.
 
@@ -614,16 +666,20 @@ def _check_video_face_target_impl(video_path, yolo_model, face_db,
         "no_target"         — person detected but nothing matched
         "empty"             — no person detected
         None                — analysis error (caller keeps the file)
+        "cancelled"         — stop was requested between frames
     """
+    cfg = run_config or RunConfig()
+    log = cfg.log
+
     duration = get_video_duration(video_path)
     plan = _compute_frame_plan(duration, FRAME_CONFIG_FACE)
     if plan is None:
-        cprint("    Could not determine video duration.", C.YELLOW)
+        log("    Could not determine video duration.", C.YELLOW)
         return None
     num_frames, interval = plan
     width = FRAME_CONFIG_FACE["width"]
 
-    cprint(f"    Duration {duration:.1f}s -> {num_frames} frames "
+    log(f"    Duration {duration:.1f}s -> {num_frames} frames "
            f"(every {interval:.1f}s, {width}px wide, streamed)", C.DIM)
 
     frame_count = 0
@@ -645,6 +701,9 @@ def _check_video_face_target_impl(video_path, yolo_model, face_db,
     for frame_idx, jpeg_bytes in enumerate(
         stream_frames(video_path, num_frames, interval, width), 1
     ):
+        if cfg.cancelled():
+            log("    Cancelled before next frame.", C.YELLOW)
+            return "cancelled"
         frame_count += 1
         stats.frames_extracted += 1
         tag = f"Frame {frame_idx}/{num_frames}"
@@ -652,7 +711,7 @@ def _check_video_face_target_impl(video_path, yolo_model, face_db,
         try:
             pil_image = Image.open(io.BytesIO(jpeg_bytes)).convert("RGB")
         except Exception as e:
-            cprint(f"    {tag}: decode error: {e}", C.RED)
+            log(f"    {tag}: decode error: {e}", C.RED)
             continue
 
         frame_bgr = np.array(pil_image)[:, :, ::-1]
@@ -666,23 +725,32 @@ def _check_video_face_target_impl(video_path, yolo_model, face_db,
         stats.yolo_time += yolo_elapsed
 
         if results.boxes is None or len(results.boxes) == 0:
-            cprint(f"    {tag}: YOLO -> no person "
-                   f"({yolo_elapsed*1000:.0f} ms)", C.DIM)
+            log(f"    {tag}: YOLO -> no person "
+                f"({yolo_elapsed*1000:.0f} ms)", C.DIM)
             continue
 
         xyxy = results.boxes.xyxy.cpu().numpy()
         classes = results.boxes.cls.cpu().numpy()
+        confs = results.boxes.conf.cpu().numpy()
         person_boxes = xyxy[classes == 0]
+        person_confs = confs[classes == 0]
+
+        cfg.emit_frame(
+            pil_image,
+            [{"box": box, "conf": float(conf)}
+             for box, conf in zip(person_boxes, person_confs)],
+            tag,
+        )
 
         if len(person_boxes) == 0:
-            cprint(f"    {tag}: YOLO -> no person "
-                   f"({yolo_elapsed*1000:.0f} ms)", C.DIM)
+            log(f"    {tag}: YOLO -> no person "
+                f"({yolo_elapsed*1000:.0f} ms)", C.DIM)
             continue
 
         persons_total += len(person_boxes)
-        cprint(f"    {tag}: YOLO -> {len(person_boxes)} person(s) "
-               f"({yolo_elapsed*1000:.0f} ms) -> known-face matching...",
-               C.BRIGHT_YELLOW, bold=True)
+        log(f"    {tag}: YOLO -> {len(person_boxes)} person(s) "
+            f"({yolo_elapsed*1000:.0f} ms) -> known-face matching...",
+            C.BRIGHT_YELLOW, bold=True)
 
         frame_had_hair_match = False
 
@@ -735,10 +803,10 @@ def _check_video_face_target_impl(video_path, yolo_model, face_db,
 
             if name != "Unknown":
                 stats.matches_found += 1
-                cprint(f"      person {person_idx}: KNOWN FACE "
-                       f"({name}, sim {face_score:.3f}, {face_size}px) "
-                       f"-- keep, stop scanning",
-                       C.BRIGHT_GREEN, bold=True)
+                log(f"      person {person_idx}: KNOWN FACE "
+                    f"({name}, sim {face_score:.3f}, {face_size}px) "
+                    f"-- keep, stop scanning",
+                    C.BRIGHT_GREEN, bold=True)
                 row["matched"] = True
                 row["match_type"] = "known"
                 if hair_log is not None:
@@ -753,13 +821,14 @@ def _check_video_face_target_impl(video_path, yolo_model, face_db,
                     f"__KNOWN_{safe_name}__sim{face_score:.3f}"
                     f"__{face_size}px.jpg",
                     label="known-face",
+                    quality=cfg.crop_quality, log=log,
                 )
                 return "target_found"
 
-            cprint(f"      person {person_idx}: UNKNOWN "
-                   f"(best sim {face_score:.3f}, face {face_size}px, "
-                   f"hair {hair_frac:.3f})",
-                   C.DIM)
+            log(f"      person {person_idx}: UNKNOWN "
+                f"(best sim {face_score:.3f}, face {face_size}px, "
+                f"hair {hair_frac:.3f})",
+                C.DIM)
 
             if best_unknown is None or face_score > best_unknown[3]:
                 best_unknown = (frame_idx, person_idx, crop.copy(), face_score)
@@ -770,7 +839,7 @@ def _check_video_face_target_impl(video_path, yolo_model, face_db,
             hair_match_frames += 1
 
     if frame_count == 0:
-        cprint("    No frames could be streamed.", C.YELLOW)
+        log("    No frames could be streamed.", C.YELLOW)
         return None
     if persons_total == 0:
         return "empty"
@@ -780,14 +849,15 @@ def _check_video_face_target_impl(video_path, yolo_model, face_db,
             and best_hair is not None):
         frame_idx, person_idx, crop, frac, hair_name, hue = best_hair
         stats.hair_matches_found += 1
-        cprint(f"    HAIR MATCH in {hair_match_frames} frame(s) "
-               f"against {hair_name} (threshold {HAIR_MATCH_MIN_FRAMES})",
-               C.BRIGHT_CYAN, bold=True)
+        log(f"    HAIR MATCH in {hair_match_frames} frame(s) "
+            f"against {hair_name} (threshold {HAIR_MATCH_MIN_FRAMES})",
+            C.BRIGHT_CYAN, bold=True)
         _save_match_crop(
             crop, matches_dir,
             f"{video_stem}__f{frame_idx}__p{person_idx}"
             f"__HAIR_MATCH_sim{frac:.3f}__{hair_name}.jpg",
             label="hair",
+            quality=cfg.crop_quality, log=log,
         )
         return "target_found_hair"
 
@@ -798,6 +868,7 @@ def _check_video_face_target_impl(video_path, yolo_model, face_db,
             f"{video_stem}__f{frame_idx}__p{person_idx}"
             f"__UNKNOWN_sim{score:.3f}.jpg",
             label="unknown",
+            quality=cfg.crop_quality, log=log,
         )
     return "no_target"
 
@@ -806,7 +877,8 @@ def _check_video_face_target_impl(video_path, yolo_model, face_db,
 def check_video_face_target(video_path, yolo_model, face_db,
                             face_detector=None, arcface_model=None,
                             threshold=KNOWN_FACE_THRESHOLD, matches_dir=None,
-                            hair_signatures=None, hair_log=None):
+                            hair_signatures=None, hair_log=None,
+                            run_config=None):
     """
     Mode 5 entry point: known-face matching with hair-colour fallback.
 
@@ -822,11 +894,13 @@ def check_video_face_target(video_path, yolo_model, face_db,
         matches_dir=matches_dir,
         hair_signatures=hair_signatures,
         hair_log=hair_log,
+        run_config=run_config,
     )
 
 
 @_release_memory_after_video
-def check_video_face_capture(video_path, yolo_model=None, matches_dir=None):
+def check_video_face_capture(video_path, yolo_model=None, matches_dir=None,
+                             run_config=None):
     """
     Face Capture mode: harvest every face YOLOv8-Face can find.
 
@@ -848,22 +922,26 @@ def check_video_face_capture(video_path, yolo_model=None, matches_dir=None):
         "faces_found" — at least one face crop was saved
         "empty"       — no face detected in any sampled frame
         None          — analysis error (caller keeps the file)
+        "cancelled"   — stop was requested between frames
     """
+    cfg = run_config or RunConfig()
+    log = cfg.log
+
     duration = get_video_duration(video_path)
     plan = _compute_frame_plan(duration, FRAME_CONFIG_FACE)
     if plan is None:
-        cprint("    Could not determine video duration.", C.YELLOW)
+        log("    Could not determine video duration.", C.YELLOW)
         return None
     num_frames, interval = plan
     width = FRAME_CONFIG_FACE["width"]
 
-    cprint(f"    Duration {duration:.1f}s -> {num_frames} frames "
-           f"(every {interval:.1f}s, {width}px wide, streamed)", C.DIM)
+    log(f"    Duration {duration:.1f}s -> {num_frames} frames "
+        f"(every {interval:.1f}s, {width}px wide, streamed)", C.DIM)
 
     try:
         face_model = load_face_detector()
     except Exception as e:
-        cprint(f"    Face detector unavailable: {e}", C.RED)
+        log(f"    Face detector unavailable: {e}", C.RED)
         return None
 
     video_stem = Path(video_path).stem
@@ -873,6 +951,9 @@ def check_video_face_capture(video_path, yolo_model=None, matches_dir=None):
     for frame_idx, jpeg_bytes in enumerate(
         stream_frames(video_path, num_frames, interval, width), 1
     ):
+        if cfg.cancelled():
+            log("    Cancelled before next frame.", C.YELLOW)
+            return "cancelled"
         frame_count += 1
         stats.frames_extracted += 1
         tag = f"Frame {frame_idx}/{num_frames}"
@@ -880,7 +961,7 @@ def check_video_face_capture(video_path, yolo_model=None, matches_dir=None):
         try:
             pil_image = Image.open(io.BytesIO(jpeg_bytes)).convert("RGB")
         except Exception as e:
-            cprint(f"    {tag}: decode error: {e}", C.RED)
+            log(f"    {tag}: decode error: {e}", C.RED)
             continue
 
         frame_bgr = np.array(pil_image)[:, :, ::-1]
@@ -897,16 +978,23 @@ def check_video_face_capture(video_path, yolo_model=None, matches_dir=None):
                 stats.face_yolo_time += (time.perf_counter() - t0)
                 stats.face_yolo_frames += 1
         except Exception as e:
-            cprint(f"    {tag}: face detection error: {e}", C.RED)
+            log(f"    {tag}: face detection error: {e}", C.RED)
             continue
 
         if results.boxes is None or len(results.boxes) == 0:
-            cprint(f"    {tag}: no face", C.DIM)
+            log(f"    {tag}: no face", C.DIM)
             continue
 
         boxes = results.boxes
         xyxy = boxes.xyxy.cpu().numpy()
         confs = boxes.conf.cpu().numpy()
+
+        cfg.emit_frame(
+            pil_image,
+            [{"box": box, "conf": float(conf)}
+             for box, conf in zip(xyxy, confs)],
+            tag,
+        )
 
         h, w = frame_bgr.shape[:2]
         found_here = 0
@@ -925,22 +1013,23 @@ def check_video_face_capture(video_path, yolo_model=None, matches_dir=None):
                 f"{video_stem}__f{frame_idx}__face{box_idx}"
                 f"__conf{float(conf):.2f}.jpg",
                 label="face",
+                quality=cfg.crop_quality, log=log,
             )
             faces_saved += 1
             found_here += 1
 
-        cprint(f"    {tag}: {found_here} face(s) saved", C.BRIGHT_CYAN)
+        log(f"    {tag}: {found_here} face(s) saved", C.BRIGHT_CYAN)
 
     if frame_count == 0:
-        cprint("    No frames could be streamed.", C.YELLOW)
+        log("    No frames could be streamed.", C.YELLOW)
         return None
 
     if faces_saved == 0:
-        cprint("    No faces detected in any sampled frame.", C.DIM)
+        log("    No faces detected in any sampled frame.", C.DIM)
         return "empty"
 
-    cprint(f"    Saved {faces_saved} face crop(s) for {video_stem}",
-           C.BRIGHT_GREEN, bold=True)
+    log(f"    Saved {faces_saved} face crop(s) for {video_stem}",
+        C.BRIGHT_GREEN, bold=True)
     return "faces_found"
 
 

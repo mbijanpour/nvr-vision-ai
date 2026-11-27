@@ -96,6 +96,7 @@ from src.pipeline import (
     find_videos,
     reset_video_counters,
 )
+from src.run_config import RunConfig
 from src.vlm import check_lm_studio
 
 
@@ -239,58 +240,58 @@ def _classify_target(result):
     return ("failed", False)
 
 
-def _print_person_result(result, bucket, is_delete):
+def _print_person_result(result, bucket, is_delete, log=cprint):
     if result is True:
-        cprint("RESULT: HUMAN CONFIRMED -> KEEP", C.BRIGHT_GREEN, bold=True)
+        log("RESULT: HUMAN CONFIRMED -> KEEP", C.BRIGHT_GREEN, bold=True)
     elif result is False:
-        cprint("RESULT: NO HUMAN -> DELETE CANDIDATE", C.BRIGHT_RED, bold=True)
+        log("RESULT: NO HUMAN -> DELETE CANDIDATE", C.BRIGHT_RED, bold=True)
     else:
-        cprint("RESULT: Analysis failed -> KEEPING for safety", C.YELLOW, bold=True)
+        log("RESULT: Analysis failed -> KEEPING for safety", C.YELLOW, bold=True)
 
 
-def _print_person_yolo_result(result, bucket, is_delete):
+def _print_person_yolo_result(result, bucket, is_delete, log=cprint):
     """Print helper for mode 2 (YOLO-only person detection)."""
     if result is True:
-        cprint("RESULT: HUMAN DETECTED (YOLO) -> KEEP", C.BRIGHT_GREEN, bold=True)
+        log("RESULT: HUMAN DETECTED (YOLO) -> KEEP", C.BRIGHT_GREEN, bold=True)
     elif result is False:
-        cprint("RESULT: NO HUMAN -> DELETE CANDIDATE", C.BRIGHT_RED, bold=True)
+        log("RESULT: NO HUMAN -> DELETE CANDIDATE", C.BRIGHT_RED, bold=True)
     else:
-        cprint("RESULT: Analysis failed -> KEEPING for safety", C.YELLOW, bold=True)
+        log("RESULT: Analysis failed -> KEEPING for safety", C.YELLOW, bold=True)
 
 
-def _print_female_result(result, bucket, is_delete):
+def _print_female_result(result, bucket, is_delete, log=cprint):
     if result == "female":
-        cprint("RESULT: FEMALE CONFIRMED -> KEEP", C.BRIGHT_GREEN, bold=True)
+        log("RESULT: FEMALE CONFIRMED -> KEEP", C.BRIGHT_GREEN, bold=True)
     elif result == "male":
-        cprint("RESULT: MALE ONLY -> DELETE CANDIDATE", C.BRIGHT_RED, bold=True)
+        log("RESULT: MALE ONLY -> DELETE CANDIDATE", C.BRIGHT_RED, bold=True)
     elif result == "empty":
-        cprint("RESULT: NO PERSON -> DELETE CANDIDATE", C.BRIGHT_RED, bold=True)
+        log("RESULT: NO PERSON -> DELETE CANDIDATE", C.BRIGHT_RED, bold=True)
     else:
-        cprint("RESULT: Analysis failed / ambiguous -> KEEPING for safety", C.YELLOW, bold=True)
+        log("RESULT: Analysis failed / ambiguous -> KEEPING for safety", C.YELLOW, bold=True)
 
 
-def _print_male_result(result, bucket, is_delete):
+def _print_male_result(result, bucket, is_delete, log=cprint):
     if result == "male":
-        cprint("RESULT: MALE CONFIRMED -> KEEP", C.BRIGHT_GREEN, bold=True)
+        log("RESULT: MALE CONFIRMED -> KEEP", C.BRIGHT_GREEN, bold=True)
     elif result == "female":
-        cprint("RESULT: FEMALE ONLY -> DELETE CANDIDATE", C.BRIGHT_RED, bold=True)
+        log("RESULT: FEMALE ONLY -> DELETE CANDIDATE", C.BRIGHT_RED, bold=True)
     elif result == "empty":
-        cprint("RESULT: NO PERSON -> DELETE CANDIDATE", C.BRIGHT_RED, bold=True)
+        log("RESULT: NO PERSON -> DELETE CANDIDATE", C.BRIGHT_RED, bold=True)
     else:
-        cprint("RESULT: Analysis failed / ambiguous -> KEEPING for safety", C.YELLOW, bold=True)
+        log("RESULT: Analysis failed / ambiguous -> KEEPING for safety", C.YELLOW, bold=True)
 
 
-def _print_target_result(result, bucket, is_delete):
+def _print_target_result(result, bucket, is_delete, log=cprint):
     if result == "target_found":
-        cprint("RESULT: FACE MATCH -> FLAGGED (high confidence)", C.BRIGHT_GREEN, bold=True)
+        log("RESULT: FACE MATCH -> FLAGGED (high confidence)", C.BRIGHT_GREEN, bold=True)
     elif result == "target_found_hair":
-        cprint("RESULT: HAIR MATCH -> FLAGGED (verify by eye)", C.BRIGHT_CYAN, bold=True)
+        log("RESULT: HAIR MATCH -> FLAGGED (verify by eye)", C.BRIGHT_CYAN, bold=True)
     elif result == "no_target":
-        cprint("RESULT: No target match in this video.", C.CYAN)
+        log("RESULT: No target match in this video.", C.CYAN)
     elif result == "empty":
-        cprint("RESULT: No person detected.", C.YELLOW)
+        log("RESULT: No person detected.", C.YELLOW)
     else:
-        cprint("RESULT: Analysis failed.", C.YELLOW)
+        log("RESULT: Analysis failed.", C.YELLOW)
 
 
 # =============================================================================
@@ -357,7 +358,7 @@ MODES = {
         "description": "Harvest every face found by YOLOv8-Face and save the crops so they can be filed into targets/<person_name>/. No Qwen, no database matching.",
         "pipeline_fn": check_video_face_capture,
         "classify_fn": lambda r: ("faces_found", False) if r == "faces_found" else ("empty", False),
-        "print_result": lambda r, b, d: cprint(f"  RESULT: {r}", C.CYAN),
+        "print_result": lambda r, b, d, log=cprint: log(f"  RESULT: {r}", C.CYAN),
         "frame_config": FRAME_CONFIG_FACE,
         "needs_qwen": False,
         "needs_target": False,
@@ -641,84 +642,112 @@ def _write_hair_csv(hair_log, matches_dir):
 # Batch runner
 # =============================================================================
 
-def _run_batch(folder, yolo_model, mode, context=None):
-    """Shared batch loop used by every mode."""
+def _run_batch(folder, yolo_model, mode, context=None, run_config=None):
+    """Shared batch loop used by every mode. Always returns the bucket dict."""
     context = context or {}
+    run_cfg = run_config or RunConfig()
+    log = run_cfg.log
 
     videos = find_videos(Path(folder))
     if not videos:
-        cprint(f"No video files found in {folder}", C.YELLOW)
-        return
+        log(f"No video files found in {folder}", C.YELLOW)
+        return {}
 
     stats.reset()
     reset_video_counters()
     buckets = {}
+    cancelled = False
 
-    cfg = mode["frame_config"]
+    frame_cfg = mode["frame_config"]
     mode_key = next((k for k, v in MODES.items() if v is mode), mode.get("name", "?"))
 
+    effective_delete = (run_cfg.delete_mode
+                        if run_cfg.delete_mode is not None else _delete_mode)
+    if _mode_never_deletes(mode):
+        effective_delete = False
+
     print()
-    cprint(f"Mode          : {mode['name']}", C.MAGENTA)
-    cprint(f"YOLO model    : {MODEL_PATH.name} (conf >= {YOLO_CONF_THRESHOLD})", C.BLUE)
-    cprint(f"Face model    : {FACE_YOLO_MODEL_NAME}", C.BLUE) # <-- ADD THIS LINE
-    cprint(f"Frame config  : {cfg['width']}px, every {cfg['interval_seconds']}s, "
-           f"{cfg['min_frames']}-{cfg['max_frames']} frames", C.CYAN)
+    log(f"Mode          : {mode['name']}", C.MAGENTA)
+    log(f"YOLO model    : {MODEL_PATH.name} (conf >= {YOLO_CONF_THRESHOLD})", C.BLUE)
+    log(f"Face model    : {FACE_YOLO_MODEL_NAME}", C.BLUE)
+    log(f"Frame config  : {frame_cfg['width']}px, every "
+        f"{frame_cfg['interval_seconds']}s, "
+        f"{frame_cfg['min_frames']}-{frame_cfg['max_frames']} frames", C.CYAN)
 
     if mode["needs_target"]:
         known_people = len(((context or {}).get("face_db") or {}).get("people") or {})
-        cprint(f"Known faces   : {known_people} person(s) in DB", C.CYAN)
-        cprint(f"Face threshold: {context.get('threshold', '?')}", C.CYAN)
-        cprint("Delete mode   : DISABLED (flag-only mode)", C.BRIGHT_GREEN, bold=True)
+        log(f"Known faces   : {known_people} person(s) in DB", C.CYAN)
+        log(f"Face threshold: {context.get('threshold', '?')}", C.CYAN)
+        log("Delete mode   : DISABLED (flag-only mode)",
+            C.BRIGHT_GREEN, bold=True)
     elif _mode_never_deletes(mode):
-        cprint("Delete mode   : DISABLED (capture-only mode)", C.BRIGHT_GREEN, bold=True)
+        log("Delete mode   : DISABLED (capture-only mode)",
+            C.BRIGHT_GREEN, bold=True)
     else:
-        delete_color = C.BRIGHT_RED if _delete_mode else C.BRIGHT_GREEN
-        delete_str = "ON (will delete)" if _delete_mode else "OFF (dry run)"
-        cprint(f"Delete mode   : {delete_str}", delete_color, bold=True)
+        delete_color = C.BRIGHT_RED if effective_delete else C.BRIGHT_GREEN
+        delete_str = "ON (will delete)" if effective_delete else "OFF (dry run)"
+        log(f"Delete mode   : {delete_str}", delete_color, bold=True)
 
-    cprint("=" * 70, C.BRIGHT_CYAN)
+    log("=" * 70, C.BRIGHT_CYAN)
 
     pipeline_start = time.perf_counter()
     pipeline_start_iso = datetime.now().isoformat()
 
     for idx, video in enumerate(videos, 1):
-        print()
-        cprint(f"[{idx}/{len(videos)}] {video.name}", C.ORANGE, bold=True)
+        if run_cfg.cancelled():
+            cancelled = True
+            log(f"[{idx}/{len(videos)}] Cancelled before starting "
+                f"'{video.name}'.", C.YELLOW, bold=True)
+            break
 
-        result = mode["pipeline_fn"](str(video), yolo_model, **context)
+        print()
+        log(f"[{idx}/{len(videos)}] {video.name}", C.ORANGE, bold=True)
+
+        result = mode["pipeline_fn"](str(video), yolo_model,
+                                     run_config=run_cfg, **context)
+
+        if result == "cancelled":
+            cancelled = True
+            buckets.setdefault("cancelled", []).append(video.name)
+            log(f"ACTION: Stopped during '{video.name}' - file left untouched.",
+                C.YELLOW, bold=True)
+            break
+
         stats.videos_processed += 1
 
         bucket, is_delete = mode["classify_fn"](result)
-        mode["print_result"](result, bucket, is_delete)
+        mode["print_result"](result, bucket, is_delete, log=log)
 
-        if is_delete and _delete_mode:
+        if is_delete and effective_delete:
             try:
                 os.remove(video)
-                cprint(f"ACTION: Deleted '{video.name}'", C.BRIGHT_RED)
+                log(f"ACTION: Deleted '{video.name}'", C.BRIGHT_RED)
                 buckets.setdefault(bucket, []).append(video.name)
             except Exception as e:
-                cprint(f"ERROR deleting: {e}", C.RED)
+                log(f"ERROR deleting: {e}", C.RED)
                 buckets.setdefault("failed", []).append(video.name)
         elif is_delete:
-            cprint("ACTION: Would delete (dry run)", C.YELLOW)
+            log("ACTION: Would delete (dry run)", C.YELLOW)
             buckets.setdefault(bucket, []).append(video.name)
         else:
             buckets.setdefault(bucket, []).append(video.name)
 
     pipeline_elapsed = time.perf_counter() - pipeline_start
 
-    _print_summary(buckets, len(videos), pipeline_elapsed)
-    stats.report()
+    _print_summary(buckets, len(videos), pipeline_elapsed, log=log,
+                   delete_mode=effective_delete, cancelled=cancelled)
+    stats.report(log=log)
 
     summary = {
         "started_at": pipeline_start_iso,
         "ended_at": datetime.now().isoformat(),
         "mode": mode_key,
-        "folder": folder,
-        "delete_mode": False if _mode_never_deletes(mode) else _delete_mode,
+        "folder": str(folder),
+        "delete_mode": effective_delete,
+        "cancelled": cancelled,
         "qwen_model": settings.LM_STUDIO_MODEL,
         "yolo_model": MODEL_PATH.name if MODEL_PATH else None,
-        "frame_config": cfg,
+        "frame_config": frame_cfg,
         "total_videos": len(videos),
         "buckets": buckets,
         "wall_clock_seconds": round(pipeline_elapsed, 2),
@@ -756,13 +785,20 @@ def _run_batch(folder, yolo_model, mode, context=None):
         _write_hair_csv(context.get("hair_log"), context.get("matches_dir"))
 
     write_json_summary(summary)
+    return buckets
 
 
-def _print_summary(buckets, total, elapsed):
+def _print_summary(buckets, total, elapsed, log=cprint, delete_mode=None,
+                   cancelled=False):
     """Print the grouped results summary."""
+    if delete_mode is None:
+        delete_mode = _delete_mode
     print()
-    section_header("RESULTS SUMMARY")
-    cprint(f"Total videos processed  : {total}", C.WHITE)
+    log("RESULTS SUMMARY", C.BRIGHT_CYAN, bold=True)
+    log(f"Total videos processed  : {total}", C.WHITE)
+    if cancelled:
+        log("Run cancelled early - remaining videos were not analysed.",
+            C.YELLOW, bold=True)
 
     for name, items in sorted(buckets.items()):
         if not items:
@@ -779,29 +815,32 @@ def _print_summary(buckets, total, elapsed):
             color, label = C.YELLOW, "No person detected"
         elif name == "failed":
             color, label = C.YELLOW, "Failed / ambiguous (kept)"
+        elif name == "cancelled":
+            color, label = C.YELLOW, "Cancelled mid-scan (untouched)"
         elif name == "deleted" or name.startswith("deleted_"):
-            color = C.BRIGHT_RED if _delete_mode else C.YELLOW
-            suffix = "" if _delete_mode else " (would delete)"
+            color = C.BRIGHT_RED if delete_mode else C.YELLOW
+            suffix = "" if delete_mode else " (would delete)"
             label = name.replace("_", " ").title() + suffix
         else:
             color, label = C.WHITE, name
-        cprint(f"{label:<34}: {len(items)}", color)
+        log(f"{label:<34}: {len(items)}", color)
 
     for name, items in sorted(buckets.items()):
         if not items:
             continue
         header = name.replace("_", " ").upper()
         if name == "matched":
-            cprint(f"\nFACE MATCHED (high confidence):", C.BRIGHT_GREEN, bold=True)
+            log("\nFACE MATCHED (high confidence):", C.BRIGHT_GREEN, bold=True)
         elif name == "matched_hair":
-            cprint(f"\nHAIR MATCHED (verify by eye):", C.BRIGHT_CYAN, bold=True)
+            log("\nHAIR MATCHED (verify by eye):", C.BRIGHT_CYAN, bold=True)
         else:
-            cprint(f"\n{header}:", C.WHITE, bold=True)
+            log(f"\n{header}:", C.WHITE, bold=True)
         for fn in items:
-            cprint(f"- {fn}", C.DIM)
+            log(f"- {fn}", C.DIM)
 
     print()
-    cprint(f"Total wall-clock time   : {elapsed:.2f}s", C.BRIGHT_WHITE, bold=True)
+    log(f"Total wall-clock time   : {elapsed:.2f}s",
+        C.BRIGHT_WHITE, bold=True)
 
 
 # =============================================================================

@@ -33,27 +33,74 @@ from src.analytics import stats
 from src.banner import C, cprint
 
 
+def _lm_studio_models(timeout):
+    """Fetch the model ids LM Studio currently reports. May raise."""
+    r = requests.get(LM_STUDIO_HEALTH_URL, timeout=timeout)
+    r.raise_for_status()
+    data = r.json()
+    return [m.get("id", "") for m in data.get("data", [])]
+
+
+def check_lm_studio_status(timeout=2.5):
+    """
+    Non-exiting LM Studio health check for the dashboard.
+
+    Returns:
+        (online, message): online is True when the health endpoint responds
+        and at least one model is loaded. The message names the configured
+        model when it is present, otherwise lists what is loaded.
+    """
+    try:
+        available = _lm_studio_models(timeout)
+    except Exception as exc:
+        return False, f"Offline ({exc.__class__.__name__})"
+
+    target = settings.LM_STUDIO_MODEL.lower()
+    if any(target in model.lower() for model in available):
+        return True, f"Online ({settings.LM_STUDIO_MODEL})"
+    if available:
+        return True, f"Online (Loaded: {', '.join(available)})"
+    return False, "LM Studio server running, but no model is loaded."
+
+
+def check_lm_studio_model(model_name, timeout=2.5):
+    """
+    Non-exiting check that a specific model is loaded.
+
+    Matching is the same case-insensitive substring rule used by the CLI
+    preflight, so the dashboard cannot disagree with `python -m src.cli`.
+    """
+    target = str(model_name or "").lower()
+    try:
+        available = _lm_studio_models(timeout)
+    except Exception as exc:
+        return False, f"LM Studio offline ({exc.__class__.__name__})"
+
+    if not available:
+        return False, "LM Studio is running but no model is loaded."
+    if target and any(target in model.lower() for model in available):
+        return True, f"Loaded in LM Studio ({model_name})"
+    return (
+        False,
+        f"`{model_name}` is not loaded. Loaded: {', '.join(available)}",
+    )
+
+
 def check_lm_studio():
     """Verify LM Studio is running and the vision model is loaded."""
-    try:
-        r = requests.get(LM_STUDIO_HEALTH_URL, timeout=5)
-        r.raise_for_status()
-        data = r.json()
-        available = [m.get("id", "") for m in data.get("data", [])]
-    except requests.exceptions.ConnectionError:
-        cprint("ERROR: Cannot reach LM Studio.", C.BRIGHT_RED, bold=True)
-        cprint(f"  Tried: {LM_STUDIO_HEALTH_URL}", C.YELLOW)
-        sys.exit(1)
-    except Exception as e:
-        cprint(f"ERROR: LM Studio preflight failed: {e}", C.BRIGHT_RED, bold=True)
-        sys.exit(1)
-
-    matched = any(settings.LM_STUDIO_MODEL.lower() in m.lower() for m in available)
-    if not matched:
-        cprint("ERROR: Required model not loaded in LM Studio.",
-               C.BRIGHT_RED, bold=True)
-        cprint(f"  Looking for : {settings.LM_STUDIO_MODEL}", C.YELLOW)
-        cprint(f"  Available   : {available}", C.YELLOW)
+    ok, message = check_lm_studio_model(settings.LM_STUDIO_MODEL, timeout=5)
+    if not ok:
+        if message.startswith("LM Studio offline (ConnectionError)"):
+            cprint("ERROR: Cannot reach LM Studio.", C.BRIGHT_RED, bold=True)
+            cprint(f"  Tried: {LM_STUDIO_HEALTH_URL}", C.YELLOW)
+        elif message.startswith("LM Studio offline ("):
+            cprint(f"ERROR: LM Studio preflight failed: {message}",
+                   C.BRIGHT_RED, bold=True)
+        else:
+            cprint("ERROR: Required model not loaded in LM Studio.",
+                   C.BRIGHT_RED, bold=True)
+            cprint(f"  Looking for : {settings.LM_STUDIO_MODEL}", C.YELLOW)
+            cprint(f"  {message}", C.YELLOW)
         sys.exit(1)
 
     cprint(f"[+] LM Studio OK  ({settings.LM_STUDIO_MODEL})", C.BRIGHT_GREEN)
