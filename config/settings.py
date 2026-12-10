@@ -79,7 +79,7 @@ VLM_STOP = ["\n", ".", ","]
 # =============================================================================
 # The fast pre-filter. Runs on every extracted frame.
 
-YOLO_MODEL_NAME = "yolov8m.pt"
+YOLO_MODEL_NAME = "yolov8n.pt"
 PERSON_CLASS_ID = 0
 
 # Minimum confidence for YOLO to flag a detection. Higher = fewer false

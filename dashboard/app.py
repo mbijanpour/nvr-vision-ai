@@ -29,6 +29,7 @@ import cv2
 import av
 import numpy as np
 import streamlit as st
+from streamlit.runtime.media_file_storage import MediaFileStorageError
 from PIL import Image, ImageDraw
 from streamlit_webrtc import webrtc_streamer, VideoProcessorBase, WebRtcMode
 from dotenv import load_dotenv
@@ -2376,7 +2377,14 @@ with tab_playback:
     if playback_mp4 is None or not playback_mp4.exists():
         st.info("Download a recording above to preview it and run AI analysis.")
     else:
-        st.video(str(playback_mp4))
+        try:
+            st.video(str(playback_mp4))
+        except MediaFileStorageError:
+            st.warning(
+                f"Cannot preview `{playback_mp4.name}` because the file "
+                "is no longer available or could not be opened. "
+                "Download the recording again if you need it."
+            )
         try:
             size_mb = playback_mp4.stat().st_size / (1024 * 1024)
             st.caption(f"`{playback_mp4.name}` · {size_mb:.1f} MB")
@@ -2461,15 +2469,29 @@ with tab_playback:
 # -----------------------------------------------------------------------------
 with tab_inspector:
     st.subheader("INTERACTIVE SINGLE-VIDEO FRAME & YOLO TESTER")
+
     if not discovered_videos:
         st.info("Select a valid CCTV video folder in the **Run Batch** tab first.")
     else:
-        chosen_vid = st.selectbox("Choose a Video to Inspect", discovered_videos, format_func=lambda p: p.name)
+        chosen_vid = st.selectbox(
+            "Choose a Video to Inspect",
+            discovered_videos,
+            format_func=lambda p: p.name,
+        )
+
         if chosen_vid.suffix.lower() in (".mp4", ".mov", ".mkv"):
-            with st.expander("▶️ Built-in Video Player Preview", expanded=False):
-                st.video(str(chosen_vid))
+            with st.expander("🎬 Built-in Video Player Preview", expanded=False):
+                try:
+                    st.video(str(chosen_vid))
+                except MediaFileStorageError:
+                    st.warning(
+                        f"Cannot preview `{chosen_vid.name}` because the file "
+                        "is no longer available or could not be opened. "
+                        "Refresh the dashboard to update the video list."
+                    )
 
         if st.button("STREAM FRAMES AND RUN YOLO"):
+            # Keep your existing code for streaming frames here.
             with st.spinner(f"Streaming frames from {chosen_vid.name} at {cfg_width}px width..."):
                 dur = video.get_video_duration(chosen_vid)
                 frame_cfg = active_mode_meta["frame_config"]
